@@ -1,0 +1,20 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+exports_files([
+    "LICENSE",
+    "NOTICE",
+    "VERSION",
+])
+
+cc_library(
+    name = "lhdcv5",
+    srcs = glob(["src/*.c", "src/*.h"]),
+    hdrs = ["include/lhdcv5_enc.h"],
+    copts = [
+        "-O2",
+        "-ffp-contract=off",
+        "-fwrapv",
+    ],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)

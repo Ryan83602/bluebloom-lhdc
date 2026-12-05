@@ -1,0 +1,62 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+exports_files([
+    "LICENSE",
+    "LICENSES/AOSP-Rust-KISS-FFT-BSD-3-Clause.txt",
+    "LICENSES/KISS-FFT-BSD-3-Clause.txt",
+    "THIRD_PARTY_NOTICES.md",
+    "VERSION",
+    "audio_codec_common/LICENSE",
+    "audio_codec_common/THIRD_PARTY_NOTICES.md",
+    "audio_codec_common/math/platform/windows/NOTICE.math.txt",
+])
+
+cc_library(
+    name = "audio_codec_common",
+    srcs = glob(["audio_codec_common/*/src/*.c", "audio_codec_common/*/src/*.h"]),
+    hdrs = glob(["audio_codec_common/*/include/**/*.h"]),
+    copts = ["-std=c11", "-ffp-contract=off", "-fno-fast-math"],
+    includes = ["audio_codec_common/core/include", "audio_codec_common/math/include"],
+)
+
+cc_library(
+    name = "support",
+    srcs = glob(["lhdc/common/src/**/*.c", "lhdc/common/src/**/*.h", "lhdc/platform/common/*.c"]),
+    hdrs = glob([
+        "lhdc/common/include/**/*.h",
+        "lhdc/platform/**/include/**/*.h",
+        "lhdc/platform/include/**/*.h",
+    ]),
+    copts = ["-std=c11", "-ffp-contract=off", "-fno-fast-math"],
+    includes = ["lhdc/common/include", "lhdc/platform/include"],
+    deps = [":audio_codec_common"],
+)
+
+# Upstream groups LHDC V2–V4 and LLAC in its V4 encoder target.
+cc_library(
+    name = "lhdc_legacy",
+    srcs = glob([
+        "lhdc/ar/src/**/*.h",
+        "lhdc/encoder/src/api/v4/**/*.c",
+        "lhdc/encoder/src/compat/v4/**/*.c",
+        "lhdc/encoder/src/compat/v4/**/*.h",
+        "lhdc/encoder/src/v4/**/*.c",
+        "lhdc/encoder/src/v4/**/*.h",
+    ]),
+    hdrs = glob(["lhdc/ar/include/**/*.h", "lhdc/encoder/include/**/*.h"]),
+    copts = [
+        "-std=c11",
+        "-ffp-contract=off",
+        "-fno-fast-math",
+        "-DLHDC_CODE_VERSION=4",
+        "-DLHDC_COMBINED_NAMESPACE=1",
+        "-DLHDC_ENCODER_WITH_AR=0",
+        "-include",
+        "third_party/lhdc_legacy/lhdc/common/include/lhdc_data_namespace.h",
+        "-include",
+        "third_party/lhdc_legacy/lhdc/encoder/src/compat/v4/ar_disabled.h",
+    ],
+    includes = ["lhdc/encoder/include"],
+    visibility = ["//Engine:__pkg__"],
+    deps = [":support", ":audio_codec_common"],
+)

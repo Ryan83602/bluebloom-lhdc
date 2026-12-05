@@ -17,7 +17,11 @@ static const double kBackoffMax = 300;
 // Automatic on 2.4 GHz Wi-Fi (or always when BBExperiments.slowABR is on): wait longer before trying a higher tier and
 // much longer after a failed attempt, so the bitrate does not bounce between two tiers under 2.4 GHz radio coexistence
 static BOOL UseSlowRecovery(void) { return [BBExperiments shared].slowABR || A2DPWiFiOn24GHzCached(); }
-static double RaiseSeconds(void) { return UseSlowRecovery() ? 15 : kRaiseSeconds; }
+static double RaiseSeconds(double requested) {
+    BOOL slow = UseSlowRecovery();
+    if (requested > 0) return slow ? requested * 2 : requested;
+    return slow ? 15 : kRaiseSeconds;
+}
 static double ProbeHoldSeconds(void) { return UseSlowRecovery() ? 60 : kProbeHoldSeconds; }
 static double BackoffInitial(void) { return UseSlowRecovery() ? 120 : kBackoffInitial; }
 static double BackoffMax(void) { return UseSlowRecovery() ? 600 : kBackoffMax; }
@@ -175,14 +179,16 @@ static os_unfair_lock gGuardLock = OS_UNFAIR_LOCK_INIT;
         }
         _probeTier = -1;
     }
-    if (depth == 0 && _clock - _calmSince >= RaiseSeconds() && _tier > _topTier) {
+    if (depth == 0 && _tier > _topTier) {
+        double raiseSeconds = RaiseSeconds(_raiseInterval);
+        if (_clock - _calmSince < raiseSeconds) return NO;
         int tier = _tier - 1;
         if (_ceiling >= 0 && tier < _ceiling) return NO;
         if (_clock < _braceUntil && tier < _braceTier) return NO;
         _probeTier = tier;
         _probeStart = _clock;
         _calmSince = _clock;
-        [self moveTo:tier reason:[NSString stringWithFormat:@"no backlog for %.0f s", RaiseSeconds()]];
+        [self moveTo:tier reason:[NSString stringWithFormat:@"no backlog for %.0f s", raiseSeconds]];
         return YES;
     }
     return NO;

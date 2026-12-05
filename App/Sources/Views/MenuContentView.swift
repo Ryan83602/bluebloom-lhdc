@@ -513,7 +513,7 @@ struct CodecPicker: View {
                 Menu {
                     CodecChoices(address: address)
                 } label: {
-                    Text(record.preferredCodec.map { CodecInfo.of($0).name } ?? String(localized: "Automatic"))
+                    Text(record.availablePreferredCodec.map { CodecInfo.of($0).name } ?? String(localized: "Automatic"))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -575,8 +575,8 @@ struct CodecChoices: View {
 
     var body: some View {
         let record = model.devices.record(address)
-        let available = model.availableCodecs
-        Picker(selection: Binding(get: { record.preferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
+        let available = model.availableCodecs(for: record)
+        Picker(selection: Binding(get: { record.availablePreferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
             Text("Automatic (best available)").tag(CodecID?.none)
             ForEach(available, id: \.self) { codec in
                 Text(verbatim: CodecInfo.of(codec).name).tag(CodecID?.some(codec))
@@ -585,7 +585,7 @@ struct CodecChoices: View {
             Text("Codec")
         }
         .pickerStyle(.inline)
-        if available.isEmpty {
+        if record.codecs.isEmpty {
             Text("Codecs appear after the first connection")
         }
     }
@@ -742,6 +742,7 @@ struct DeviceRow: View {
 
     var body: some View {
         let record = model.devices.record(device.address)
+        let codecs = model.availableCodecs(for: record)
         let active = device.address == model.settings.activeDevice
         Button {
             model.activate(device)
@@ -757,11 +758,10 @@ struct DeviceRow: View {
                     // Truncate in the middle (keeping distinguishing tails like "#2 - Find My"); hovering shows the full name
                     Text(device.name).font(.system(size: 12, weight: active ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
                         .help(Text(verbatim: device.name))
-                    if record.codecs.isEmpty {
-                        Text(subtitle(record: record, active: active)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    if record.codecs.isEmpty || (codecs.isEmpty && record.mode != .system) {
+                        Text(subtitle(record: record)).font(.system(size: 10.5)).foregroundStyle(.secondary)
                     } else {
                         // Codec badges can't shrink; when they don't fit, show fewer from the low-priority end, otherwise the row widens the panel and shifts all content left
-                        let codecs = chips(record)
                         ViewThatFits(in: .horizontal) {
                             ForEach((0...codecs.count).reversed(), id: \.self) { count in
                                 badges(Array(codecs.prefix(count)), record: record, active: active)
@@ -805,12 +805,7 @@ struct DeviceRow: View {
         }
     }
 
-    private func chips(_ record: DeviceRecord) -> [CodecID] {
-        let supported = Set(record.codecs.compactMap(\.codec))
-        return model.settings.codecPriority.filter(supported.contains)
-    }
-
-    private func subtitle(record: DeviceRecord, active: Bool) -> String {
+    private func subtitle(record: DeviceRecord) -> String {
         if record.mode == .system { return String(localized: "Handled by macOS") }
         return device.isConnected ? String(localized: "Connected") : String(localized: "Not connected")
     }
@@ -830,8 +825,8 @@ struct DeviceMenu: View {
         } label: {
             Text("Connection")
         }
-        let supported = model.settings.codecPriority.filter(Set(record.codecs.compactMap(\.codec)).contains)
-        Picker(selection: Binding(get: { record.preferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
+        let supported = model.availableCodecs(for: record)
+        Picker(selection: Binding(get: { record.availablePreferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
             Text("Automatic").tag(CodecID?.none)
             ForEach(supported, id: \.self) { codec in
                 Text(verbatim: CodecInfo.of(codec).name).tag(CodecID?.some(codec))

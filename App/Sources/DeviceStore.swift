@@ -6,7 +6,7 @@ import Observation
 
 // Who connects these headphones
 enum DeviceMode: String, CaseIterable, Identifiable {
-    case automatic = "auto"  // Blue Bloom takes over when the headphones support a better codec than macOS (LDAC, aptX family), otherwise left to macOS
+    case automatic = "auto"  // Blue Bloom takes over when it can use a better codec than macOS
     case always              // Always taken over by Blue Bloom (allows SBC XQ, a chosen AAC bitrate, etc.)
     case system              // Never taken over; macOS always connects them itself
     var id: String { rawValue }
@@ -45,6 +45,14 @@ struct DeviceRecord {
     // Highest bitrate per codec discovered at runtime (kbps, keyed by CodecID): the headphones can't take more (see A2DPEncoder mediaStalled)
     var maxKbps: [String: Double] = [:]
     var lastSeen: Date?
+
+    var availableCodecIDs: Set<CodecID> {
+        Set(codecs.compactMap { $0.sampleRates.isEmpty ? nil : $0.codec })
+    }
+
+    var availablePreferredCodec: CodecID? {
+        preferredCodec.flatMap { availableCodecIDs.contains($0) ? $0 : nil }
+    }
 }
 
 @MainActor

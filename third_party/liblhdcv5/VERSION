@@ -1,0 +1,4 @@
+LHDC-V5-Encoder 3f9d1980fa9c57cdfb78792f9455a7dbac50edda
+https://github.com/WillyBilly06/LHDC-V5-Encoder/tree/3f9d1980fa9c57cdfb78792f9455a7dbac50edda
+The encoder source, public header and Apache license are from this commit.
+Modified by Blue Bloom on 2026-12-05 to expose direct bitrate selection and check the exact frame size against the packet MTU.

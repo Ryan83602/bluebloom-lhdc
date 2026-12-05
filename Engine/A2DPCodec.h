@@ -16,6 +16,11 @@ extern CodecID const CodecIDAAC NS_SWIFT_NAME(aac);           // @"aac"
 extern CodecID const CodecIDAptX NS_SWIFT_NAME(aptX);          // @"aptx"
 extern CodecID const CodecIDAptXHD NS_SWIFT_NAME(aptXHD);        // @"aptx-hd"
 extern CodecID const CodecIDLDAC NS_SWIFT_NAME(ldac);          // @"ldac"
+extern CodecID const CodecIDLHDCV5 NS_SWIFT_NAME(lhdcV5);      // @"lhdc-v5"
+extern CodecID const CodecIDLHDCV4 NS_SWIFT_NAME(lhdcV4);      // @"lhdc-v4"
+extern CodecID const CodecIDLHDCV3 NS_SWIFT_NAME(lhdcV3);      // @"lhdc-v3"
+extern CodecID const CodecIDLHDCV2 NS_SWIFT_NAME(lhdcV2);      // @"lhdc-v2"
+extern CodecID const CodecIDLLAC NS_SWIFT_NAME(llac);          // @"llac"
 
 // Bitrate tier: declared by the codec itself; the Settings page, menu and CLI list tiers from it. Adaptive tiers move between minimumKbps and the cap according to the link
 @interface CodecPreset : NSObject
@@ -125,7 +130,8 @@ extern CodecID const CodecIDLDAC NS_SWIFT_NAME(ldac);          // @"ldac"
 + (NSString *)describeElement:(NSData *)element;
 // Display name of a codec information element: implemented codecs use their own name, others the codec ID (hex; vendor codecs e.g. D7/AD)
 + (NSString *)nameForElement:(NSData *)element;
-+ (RemoteCodec *)remoteCodecForElement:(NSData *)element;
+// Some endpoints advertise more than one selectable implementation in the same element.
++ (NSArray<RemoteCodec *> *)remoteCodecsForElement:(NSData *)element;
 
 // Declared by subclasses (the UI, settings and CLI look only at these)
 @property (nonatomic, readonly) NSString *vendorName;  // Company or organization the codec belongs to

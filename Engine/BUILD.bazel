@@ -21,6 +21,8 @@ objc_library(
         "//third_party/libldac:ldac",
         "//third_party/sbc",
         "//third_party/libfreeaptx:freeaptx",
+        "//third_party/liblhdcv5:lhdcv5",
+        "//third_party/lhdc_legacy",
     ],
 )
 

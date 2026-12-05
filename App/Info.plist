@@ -28,18 +28,18 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.2</string>
+	<string>1.1.3</string>
 	<key>CFBundleVersion</key>
-	<string>17</string>
+	<string>19</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 Blue Bloom contributors</string>
+	<string>© 2026 Jonathan Lu and Blue Bloom contributors, with LHDC modifications by Ryan83602</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.music</string>
 	<!-- Shown only in the menu bar, not in the Dock -->
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Blue Bloom connects to your Bluetooth headphones to stream audio with high-quality codecs such as LDAC and aptX.</string>
+	<string>Blue Bloom connects to your Bluetooth headphones to stream audio with high-quality codecs such as LHDC, LDAC and aptX.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Blue Bloom reads the sample rate of the current Apple Music track so it can match it, and asks for administrator permission to install its virtual audio device.</string>
 </dict>

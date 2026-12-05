@@ -37,7 +37,7 @@
   "Audio Device": "Périphérique audio",
   "Automatic": "Automatique",
   "Automatic (best available)": "Automatique (meilleur disponible)",
-  "Automatic: Blue Bloom takes over when the headphones support a better codec than macOS (LDAC or aptX). Otherwise macOS keeps them.": "Automatique : Blue Bloom prend le relais quand le casque prend en charge un meilleur codec que macOS (LDAC ou aptX). Sinon, macOS le garde.",
+  "Automatic mode lets Blue Bloom take over when it can use a better codec than macOS.": "En mode automatique, Blue Bloom prend le relais s’il peut utiliser un meilleur codec que macOS.",
   "Balanced · %@": "Équilibré · %@",
   "Battery": "Batterie",
   "Before you start, here's what Blue Bloom does on your Mac.": "Avant de commencer, voici ce que Blue Bloom fait sur votre Mac.",

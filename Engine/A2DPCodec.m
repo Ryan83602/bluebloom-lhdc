@@ -10,6 +10,11 @@ CodecID const CodecIDAAC = @"aac";
 CodecID const CodecIDAptX = @"aptx";
 CodecID const CodecIDAptXHD = @"aptx-hd";
 CodecID const CodecIDLDAC = @"ldac";
+CodecID const CodecIDLHDCV5 = @"lhdc-v5";
+CodecID const CodecIDLHDCV4 = @"lhdc-v4";
+CodecID const CodecIDLHDCV3 = @"lhdc-v3";
+CodecID const CodecIDLHDCV2 = @"lhdc-v2";
+CodecID const CodecIDLLAC = @"llac";
 
 uint32_t A2DPReadLE32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -203,8 +208,15 @@ double A2DPBestSampleRate(NSArray<NSNumber *> *rates, double desired, BOOL stric
     // With a codec information element, re-recognize it against the current registry: codec plugins linked in later are recognized
     // and selectable right away; codecs not built into this build show as the codec ID
     NSData *element = [coder decodeObjectOfClass:NSData.class forKey:@"element"];
-    if (element.length >= 2) return [A2DPCodec remoteCodecForElement:element];
-    return [self initWithCodec:[coder decodeObjectOfClass:NSString.class forKey:@"codec"]
+    CodecID identifier = [coder decodeObjectOfClass:NSString.class forKey:@"codec"];
+    if (element.length >= 2) {
+        NSArray<RemoteCodec *> *codecs = [A2DPCodec remoteCodecsForElement:element];
+        for (RemoteCodec *codec in codecs) {
+            if ([codec.codec isEqualToString:identifier]) return codec;
+        }
+        return codecs.firstObject;
+    }
+    return [self initWithCodec:identifier
                           name:[coder decodeObjectOfClass:NSString.class forKey:@"name"] ?: @"?"
                    sampleRates:[coder decodeArrayOfObjectsOfClass:NSNumber.class forKey:@"rates"] ?: @[]
                        element:[coder decodeObjectOfClass:NSData.class forKey:@"element"] ?: [NSData data]];
@@ -257,23 +269,36 @@ static NSMutableArray<Class> *gCodecClasses;
     return nil;
 }
 
-// Implemented codecs use their own name; others get only the codec ID (hex, no zero padding): "vendor ID/codec ID" for vendor
-// codecs, e.g. D7/AD, the type byte for other codec types. Unknown codecs are not given names
+// Implemented codecs use their own name. Known legacy LHDC variants have labels for capability reports.
 + (NSString *)nameForElement:(NSData *)element {
     const uint8_t *info = element.bytes;
     if (element.length < 2) return @"?";
     A2DPCodec *codec = [self codecForElement:element];
     if (codec) return codec.displayName;
     if (info[1] == kCodecVendor && element.length >= 8) {
-        return [NSString stringWithFormat:@"%X/%X", A2DPReadLE32(info + 2), A2DPReadLE16(info + 6)];
+        uint32_t vendor = A2DPReadLE32(info + 2);
+        uint16_t vendorCodec = A2DPReadLE16(info + 6);
+        if (vendor == kLhdcVendorID) {
+            switch (vendorCodec) {
+                case kLhdcV1CodecID: return @"LHDC V1";
+                case kLhdcV1LLCodecID: return @"LHDC-LL (V1)";
+            }
+        }
+        return [NSString stringWithFormat:@"%X/%X", vendor, vendorCodec];
     }
     return [NSString stringWithFormat:@"%02X", info[1]];
 }
 
-+ (RemoteCodec *)remoteCodecForElement:(NSData *)element {
-    A2DPCodec *codec = [self codecForElement:element];
-    return [[RemoteCodec alloc] initWithCodec:codec.identifier name:[self nameForElement:element]
-                                  sampleRates:codec ? [codec sampleRatesInCapability:element] : @[] element:element];
++ (NSArray<RemoteCodec *> *)remoteCodecsForElement:(NSData *)element {
+    NSMutableArray<RemoteCodec *> *result = [NSMutableArray array];
+    for (A2DPCodec *codec in [self allCodecs]) {
+        if ([codec matchesElement:element]) {
+            [result addObject:[[RemoteCodec alloc] initWithCodec:codec.identifier name:codec.displayName
+                                                   sampleRates:[codec sampleRatesInCapability:element] element:element]];
+        }
+    }
+    if (result.count) return result;
+    return @[[[RemoteCodec alloc] initWithCodec:nil name:[self nameForElement:element] sampleRates:@[] element:element]];
 }
 
 + (NSString *)describeElement:(NSData *)element {

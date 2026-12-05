@@ -1,0 +1,7 @@
+LHDC Codec Library e11781a89cf7c3dd2afcc1b95464d40ac3293789 (V2–V4 and LLAC encoder sources)
+https://github.com/bcyj/LHDC_Codes/tree/e11781a89cf7c3dd2afcc1b95464d40ac3293789
+
+Shared math and ring buffers from audio_codec_common 9863559538437994a50eedd6597bf955eb80e41a
+https://github.com/bcyj/audio_codec_common/tree/9863559538437994a50eedd6597bf955eb80e41a
+
+Modified by Blue Bloom on 2026-12-05. The AR-disabled include uses the V4 compatibility header, and macOS builds omit the ELF diagnostic aliases.

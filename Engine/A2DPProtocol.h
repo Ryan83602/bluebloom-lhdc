@@ -41,6 +41,11 @@ enum { kMediaAudio = 0x00 };
 // A2DP codec types: PipeWire spa/plugins/bluez5/a2dp-codec-caps.h L31-35
 enum { kCodecSBC = 0x00, kCodecMPEG24 = 0x02, kCodecVendor = 0xFF };
 
+// Savitech codec IDs within the A2DP vendor codec information element.
+static const uint32_t kLhdcVendorID = 0x0000053A;
+enum { kLhdcV1CodecID = 0x484C, kLhdcV1LLCodecID = 0x4C4C,
+       kLhdcV2CodecID = 0x4C32, kLhdcV3CodecID = 0x4C33, kLhdcV5CodecID = 0x4C35 };
+
 // aptX: PipeWire a2dp-codec-caps.h L148-168;
 // configuration byte: see a2dp_aptx_t in the same file (little-endian bit fields: low 4 bits channel mode, high 4 bits sample rate)
 static const uint32_t kAptxVendorID = 0x0000004F;

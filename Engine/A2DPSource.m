@@ -176,7 +176,6 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
 @property (nonatomic) uint8_t mediaType;
 @property (nonatomic) uint8_t sepType;
 @property (nonatomic, copy, nullable) NSData *codecElement;      // Contents of the media codec service category (from the media type byte)
-@property (nonatomic, strong, nullable) A2DPCodec *codec;        // Codec implemented on our side; nil if not implemented
 @property (nonatomic) BOOL delayReporting;
 @property (nonatomic) BOOL busy;                                 // Configuring it returned 0x31/0x13 during this connection
 @end
@@ -1392,7 +1391,6 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         if (offset + 2 + size > length) break;
         if (category == kCatMediaCodec && size >= 2) {
             endpoint.codecElement = [NSData dataWithBytes:data length:size];
-            endpoint.codec = [A2DPCodec codecForElement:endpoint.codecElement];
             BBLog(@"  SEID %u codec: %@", endpoint.seid, [A2DPCodec describeElement:endpoint.codecElement]);
         } else if (category == kCatDelayReporting) {
             endpoint.delayReporting = YES;
@@ -1408,12 +1406,17 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     for (SinkEndpoint *endpoint in _endpoints) {
         if (!endpoint.codecElement) continue;
-        RemoteCodec *codec = [A2DPCodec remoteCodecForElement:endpoint.codecElement];
         // One codec may have several endpoints (the XM4 keeps two sets per codec for multipoint); report it once; endpoint
         // selection tries endpoints one by one separately
-        if ([names containsObject:codec.name]) continue;
-        [codecs addObject:codec];
-        [names addObject:codec.name];
+        for (RemoteCodec *codec in [A2DPCodec remoteCodecsForElement:endpoint.codecElement]) {
+            NSUInteger index = [names indexOfObject:codec.name];
+            if (index == NSNotFound) {
+                [codecs addObject:codec];
+                [names addObject:codec.name];
+            } else if (codec.sampleRates.count && codecs[index].sampleRates.count == 0) {
+                codecs[index] = codec;
+            }
+        }
     }
     _remoteCodecs = codecs;
     BBLog(@"Result: the headphones declare %@", names.count ? [names componentsJoinedByString:@", "] : @"(no audio Sink endpoint)");
@@ -1459,16 +1462,6 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     for (CodecID codec in _options.priority) {
         if (![order containsObject:codec]) [order addObject:codec];
     }
-    NSMutableArray<SinkEndpoint *> *candidates = [NSMutableArray array];
-    for (CodecID codec in order) {
-        SinkEndpoint *best = nil;
-        for (SinkEndpoint *endpoint in _endpoints) {
-            if (![endpoint.codec.identifier isEqualToString:codec]) continue;
-            // Several endpoints for one codec (e.g. SEID 3 and 6 on WH-1000XM4): prefer one not in use and not reported busy this time
-            if (!best || (best.inUse && !endpoint.inUse) || (best.busy && !endpoint.busy && !endpoint.inUse)) best = endpoint;
-        }
-        if (best) [candidates addObject:best];
-    }
     // A process tap follows the system output device, so its sample rate cannot be changed; the virtual device is set by this
     // session (except values already tried and found unsettable, and all of them while another program holds the device
     // exclusively); test tone and file can use anything
@@ -1483,8 +1476,16 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     // We used to filter all codecs by "same family" first: a 44.1k track knocked out codecs that only support 48k and fell
     // back to a lower codec, even when one was preferred (2026-10-14 02:26)
     CodecChoice *choice = [CodecChoice new];
-    for (SinkEndpoint *endpoint in candidates) {
-        CodecID codec = endpoint.codec.identifier;
+    for (CodecID codec in order) {
+        A2DPCodec *implementation = [A2DPCodec codecWithID:codec];
+        if (!implementation) continue;
+        SinkEndpoint *endpoint = nil;
+        for (SinkEndpoint *candidate in _endpoints) {
+            if (!candidate.codecElement || ![implementation matchesElement:candidate.codecElement]) continue;
+            // Several endpoints may accept the same mode. Prefer one not in use and not reported busy this time.
+            if (!endpoint || (endpoint.inUse && !candidate.inUse) || (endpoint.busy && !candidate.busy && !candidate.inUse)) endpoint = candidate;
+        }
+        if (!endpoint) continue;
         CodecFallbackReason reason = CodecFallbackNone;
         double rate = 0;
         if (_failedCodecs[codec]) {
@@ -1495,7 +1496,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
             // rates: what the codec takes; reachable: those the capture device runs at or can be switched to
             NSMutableArray<NSNumber *> *rates = [NSMutableArray array];
             NSMutableArray<NSNumber *> *reachable = [NSMutableArray array];
-            for (NSNumber *value in [endpoint.codec sampleRatesInCapability:endpoint.codecElement]) {
+            for (NSNumber *value in [implementation sampleRatesInCapability:endpoint.codecElement]) {
                 if (_options.maxSampleRate > 0 && value.doubleValue > _options.maxSampleRate) continue;
                 [rates addObject:value];
                 if (_useVirtualDevice && value.doubleValue != current && (deviceHeld || [_unsettableRates containsObject:value])) continue;
@@ -1514,7 +1515,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
             if (!rate) reason = CodecFallbackUnsupportedRate;
         }
         if (rate) {
-            CodecConfiguration *configuration = [endpoint.codec configurationForCapability:endpoint.codecElement sampleRate:rate options:_options];
+            CodecConfiguration *configuration = [implementation configurationForCapability:endpoint.codecElement sampleRate:rate options:_options];
             if (configuration) {
                 choice.endpoint = endpoint;
                 choice.configuration = configuration;
@@ -1545,7 +1546,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         [self stopWithReason:@"None of the codecs the headphones declare is usable here right now, handing the connection back to macOS" exitCode:SourceExitHandedToSystem];
         return;
     }
-    A2DPCodec *codec = choice.endpoint.codec;
+    A2DPCodec *codec = [A2DPCodec codecWithID:choice.configuration.codec];
     NSString *error = nil;
     if (![codec prepareWithError:&error]) {
         BBLog(@"%@ encoder unavailable (%@), moving to the next codec by priority", codec.displayName, error);
@@ -1622,7 +1623,7 @@ static NSString *ProcessLabel(pid_t pid) {
 - (void)sendConfiguration:(CodecConfiguration *)configuration endpoint:(SinkEndpoint *)endpoint {
     if (endpoint != _chosen) _configureRetries = 0;
     _chosen = endpoint;
-    _codec = endpoint.codec;
+    _codec = [A2DPCodec codecWithID:configuration.codec];
     _configuration = configuration;
     NSMutableData *request = [NSMutableData data];
     uint8_t head[] = { (uint8_t)(endpoint.seid << 2), kLocalSeid << 2, kCatMediaTransport, 0, kCatMediaCodec, (uint8_t)configuration.element.length };
@@ -1719,7 +1720,8 @@ static const double kQuietPollInterval = 0.02;
 // Another endpoint with the same codec that is not in use and has not reported busy this time
 - (nullable SinkEndpoint *)idleEndpointLike:(SinkEndpoint *)endpoint {
     for (SinkEndpoint *other in _endpoints) {
-        if (other != endpoint && other.codec == endpoint.codec && !other.inUse && !other.busy) return other;
+        if (other != endpoint && other.codecElement && !other.inUse && !other.busy &&
+            [_codec matchesElement:other.codecElement]) return other;
     }
     return nil;
 }

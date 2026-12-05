@@ -17,14 +17,15 @@ enum UpdateState: Equatable {
 }
 
 enum UpdateChecker {
-    static let projectURL = URL(string: "https://github.com/jonathanlu98/bluebloom")!
-    static let releasesURL = URL(string: "https://github.com/jonathanlu98/bluebloom/releases/latest")!
-    static let latestReleaseAPI = URL(string: "https://api.github.com/repos/jonathanlu98/bluebloom/releases/latest")!
+    private static let repository = "Ryan83602/bluebloom-lhdc"
+    static let projectURL = URL(string: "https://github.com/\(repository)")!
+    static let releasesURL = projectURL.appendingPathComponent("releases/latest")
+    static let latestReleaseAPI = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
     static let autoCheckInterval: TimeInterval = 24 * 60 * 60
 
-    private static let etagKey = "UpdateCheckETag"
-    private static let cachedVersionKey = "UpdateCachedVersion"
-    private static let cachedURLKey = "UpdateCachedURL"
+    private static let etagKey = "LHDCUpdateCheckETag"
+    private static let cachedVersionKey = "LHDCUpdateCachedVersion"
+    private static let cachedURLKey = "LHDCUpdateCachedURL"
 
     private struct GitHubRelease: Decodable {
         let tagName: String
@@ -72,7 +73,8 @@ enum UpdateChecker {
         guard !cleaned.isEmpty else { return nil }
         let withoutBuild = cleaned.split(separator: "+", maxSplits: 1).first.map(String.init) ?? cleaned
         let parts = withoutBuild.split(separator: "-", maxSplits: 1)
-        let coreStrings = parts[0].split(separator: ".")
+        guard let core = parts.first else { return nil }
+        let coreStrings = core.split(separator: ".")
         guard !coreStrings.isEmpty else { return nil }
         var nums: [Int] = []
         for s in coreStrings {
@@ -87,7 +89,7 @@ enum UpdateChecker {
         guard let raw, let url = URL(string: raw),
               url.scheme == "https",
               url.host?.lowercased() == "github.com",
-              url.path.lowercased().hasPrefix("/jonathanlu98/bluebloom/")
+              url.path.lowercased().hasPrefix("/\(repository.lowercased())/releases/")
         else {
             return releasesURL
         }

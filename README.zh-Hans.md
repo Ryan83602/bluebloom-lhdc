@@ -2,13 +2,13 @@
   <img src="docs/images/icon.png" width="128" height="128" alt="Blue Bloom 图标">
 </p>
 
-<h1 align="center">Blue Bloom</h1>
+<h1 align="center">Blue Bloom LHDC 版</h1>
 
 <p align="center">为 Mac 带来高品质蓝牙音频</p>
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 
-Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声音推到蓝牙耳机：**LDAC、aptX HD、aptX、AAC 或 SBC**。macOS 自己只会用 AAC 或 SBC。
+Blue Bloom 是一款菜单栏 app，可用 **LHDC-V、LHDC V2–V4、LLAC、LDAC、aptX HD、aptX、AAC 或 SBC** 把 Mac 的声音推到蓝牙耳机。实际可选编码取决于耳机当前的工作模式。
 
 <p align="center">
   <picture>
@@ -21,20 +21,21 @@ Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声
 
 ## 功能
 
-- **更好的编码**：LDAC 最高 96 kHz / 24 位（330、660 或 990 kbps），aptX HD（24 位），aptX，最高 320 kbps 的 AAC，以及包括 SBC XQ（双声道，约 500 kbps）在内的 SBC。
-- **自适应码率**：蓝牙链路拥堵时，LDAC、SBC、AAC 自动降码率，链路好转后再升回来。
+- **LHDC 编码**支持最高 192 kHz / 24 位的 LHDC V5，以及 LHDC V2–V4 和 LLAC。LHDC V5 默认使用自适应码率，也可手动选择 525、550、600、700、750、800、825、850 kbps 等中间档。实际可用的采样率和码率取决于耳机和蓝牙链路。
+- **其他编码**包括最高 96 kHz / 24 位的 LDAC（330、660 或 990 kbps）、aptX HD（24 位）、aptX、最高 320 kbps 的 AAC，以及包括 SBC XQ（双声道，约 500 kbps）在内的 SBC。
+- **自适应码率**支持 LHDC V5、LDAC、SBC 和 AAC。蓝牙链路拥堵时自动降档，链路好转后再升档。
 - **Wi-Fi 共存与抗干扰**：自动识别 2.4 GHz Wi-Fi 并调整单包大小与恢复节奏；在**设置 › 高级 › Wi-Fi 干扰**里还提供可选的**推流时暂停隔空投送和隔空播放**开关，用于避免共用 Wi-Fi 与蓝牙射频的 Mac 因 AWDL 发现突发造成的断音。
 - **采样率跟随音乐**：Apple Music 播放时尽量用曲目的采样率（在编码支持的范围内），其他时候跟随输出设备。播放器把设备设成编码不支持的采样率时（比如 Roon 独占模式向 aptX 耳机播放 96 kHz 专辑），Blue Bloom 会转换到编码支持的最接近的采样率。
 - **音量和按键**：Mac 的音量直接调耳机自己的功放（AVRCP 绝对音量），耳机上的播放、暂停、切歌按键控制 Mac。
 - 菜单里显示耳机**电量**。
-- **自动模式**：只有耳机支持比 macOS 更好的编码（LDAC 或 aptX）时才接管，否则留给 macOS。
+- **自动模式**会在耳机支持 LHDC、LLAC、LDAC 或 aptX 等高品质编码时接管连接。
 - **检查更新**：支持每天自动检查一次 GitHub Releases 新版本（可在**设置 › 通用**关闭，也可在**设置 › 关于**手动检查）。
 - 界面支持英文、简体中文、繁体中文、日文、韩文、德文、法文、西班牙文。
 
 ## 系统要求
 
-- Apple 芯片或 Intel 处理器的 Mac，macOS 14.2 或更高版本。
-- 在 Apple 芯片的 macOS 27 上测试过，在 Intel 机器的 macOS 26 上做过初步测试。其他版本上，Blue Bloom 会先征得你同意再接管耳机。
+- 发布的 `.app` 适用于运行 macOS 14.2 或更高版本的 Apple 芯片 Mac。
+- 用 Moondrop Golden Ages 2 在 macOS 27.2.1 上实测了 LHDC V5 推流。LHDC V2–V4 和 LLAC 通过离线编码测试。在程序未验证过的 macOS 版本上，Blue Bloom 会先征得你同意再接管耳机。
 
 ## 工作原理
 
@@ -52,19 +53,19 @@ Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声
 
 ### 下载
 
-1. 从 [Releases](https://github.com/jonathanlu98/bluebloom/releases) 下载 `BlueBloom-<版本>.dmg`，打开后把 Blue Bloom 拖进「应用程序」。
-2. 打开 Blue Bloom。它还没有用 Apple 开发者 ID 签名，第一次打开会被 macOS 拦下：到**系统设置 › 隐私与安全性**里点**仍要打开**。
+1. 下载适用于 Apple 芯片的压缩包，解压后将 `BlueBloom.app` 拖到「应用程序」。[从 GitHub Releases 下载](https://github.com/Ryan83602/bluebloom-lhdc/releases/latest)
+2. 打开 Blue Bloom。此发布版使用临时签名（ad-hoc）。若首次打开被 macOS 拦下，可在**系统设置 › 隐私与安全性**里点**仍要打开**。
 3. 允许访问蓝牙，阅读首次说明，按提示安装 Blue Bloom 音频设备，需要输入一次管理员密码。
 
-由于还没有开发者 ID 签名，每次更新后 macOS 都会重新询问蓝牙权限。
+更新后，macOS 可能重新询问蓝牙权限。
 
 ### 从源码构建
 
 你需要 Xcode 26 或更高版本，以及 [Bazelisk](https://github.com/bazelbuild/bazelisk)（`brew install bazelisk`）。
 
 ```sh
-git clone https://github.com/jonathanlu98/bluebloom.git
-cd bluebloom
+git clone https://github.com/Ryan83602/bluebloom-lhdc.git
+cd bluebloom-lhdc
 tools/install-app.sh
 ```
 
@@ -73,6 +74,7 @@ tools/install-app.sh
 ## 使用
 
 - 点菜单栏的 Blue Bloom 图标：打开或关闭、选择耳机，在推流卡片里切换编码或音质。
+- 若耳机提供单独的 LHDC 模式，在配套软件中启用并重新连接到 Mac。在推流卡片中选择 **LHDC V5**，再选择**自适应**或固定码率。
 - 选择耳机或点**连接**时，Blue Bloom 才会去连接；耳机自己连上 Mac 时（比如开机后）也会接管。它不会自行连接或重试。
 - **设置**里有通用、编码、音频、设备、高级、关于几页。
 - 想彻底移除，用**设置 › 高级 › 卸载 Blue Bloom…**：删除音频设备、AWDL 辅助程序（如已安装）、登录项、设置和日志，再把 app 移到废纸篓。
@@ -82,7 +84,7 @@ tools/install-app.sh
 开发者手上没有大多数耳机，能不能修好全靠日志。
 
 1. 出问题后尽快打开**设置 › 高级 › 导出诊断信息…**，它会在桌面保存 `BlueBloom-Diagnostics-<日期>.zip`，里面有 Blue Bloom 的日志和最近两小时的 macOS 蓝牙日志。蓝牙地址已打码，设备名称会保留。
-2. 用 **Bug report** 表单[提交 issue](https://github.com/jonathanlu98/bluebloom/issues/new/choose)，附上这个 zip；表单里还要贴上**复制诊断信息**得到的摘要。
+2. 用 **Bug report** 表单提交问题，附上 ZIP 和通过**复制诊断信息**得到的摘要。[提交 issue](https://github.com/Ryan83602/bluebloom-lhdc/issues/new/choose)
 
 非常欢迎报告还没测过的耳机：**Headphones report** 表单用来收集 Blue Bloom 在你的耳机上的表现，好坏都可以。可以用中文写。
 
@@ -103,8 +105,15 @@ bazel-bin/CLI/bluebloom codectest            # 不用耳机，用每种编码编
 
 界面文字用 String Catalog 做本地化。改了界面文字后运行 `zsh tools/i18n/update-strings.sh`，把翻译写进 `tools/i18n/translations/<语言>.json`，再运行 `python3 tools/i18n/apply-translations.py`。
 
+## 署名
+
+- Jonathan Lu 创建了 Blue Bloom。[原项目](https://github.com/jonathanlu98/bluebloom)
+- Ryan83602 维护 Blue Bloom 的 LHDC 修改版。[GitHub 主页](https://github.com/Ryan83602)
+- LHDC V5 编码器来自 WillyBilly06 和 Android 开源项目。[LHDC-V5-Encoder](https://github.com/WillyBilly06/LHDC-V5-Encoder)
+- LHDC V2–V4 和 LLAC 编码器来自 bcyj 维护的 LHDC Codec Library。[LHDC_Codes](https://github.com/bcyj/LHDC_Codes)
+
 ## 许可证
 
-Blue Bloom 以 [MIT 许可证](LICENSE)发布。其中包含的第三方代码各有自己的许可证（Apache 2.0 和 LGPL 2.1），详见 [`third_party/README.md`](third_party/README.md)。app 的**设置 › 关于**里有完整声明。
+Blue Bloom 原始源码保留 MIT 许可证。包含 LHDC V2–V4 和 LLAC 编码器的应用整体按 GPL-3.0 分发。App 的**设置 › 关于**里有完整声明。[MIT 许可证](LICENSE) · [GPL-3.0 许可证](third_party/lhdc_legacy/LICENSE) · [第三方许可证和源码版本](third_party/README.md)
 
-LDAC 是 Sony Corporation 的商标。aptX 是 Qualcomm Technologies, Inc. 的商标。Bluetooth 是 Bluetooth SIG, Inc. 的注册商标。其他名称归各自所有者。Blue Bloom 与上述公司没有关联，也未获其认可或认证，按原样提供，不做任何担保。
+LHDC 和 LLAC 是 Savitech Corporation 的商标。LDAC 是 Sony Corporation 的商标。aptX 是 Qualcomm Technologies, Inc. 的商标。Bluetooth 是 Bluetooth SIG, Inc. 的注册商标。其他名称归各自所有者。Blue Bloom 与上述公司没有关联，也未获其认可或认证，按原样提供，不做任何担保。

@@ -2,6 +2,16 @@
 
 All notable changes to Blue Bloom are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). Versions before 1.0 are pre-releases.
 
+## [1.1.3] - 2026-12-05
+
+First release of Ryan83602's LHDC fork of Jonathan Lu's Blue Bloom. The downloadable app is built for Apple silicon and uses an ad-hoc signature.
+
+### Added
+
+- LHDC V5, LHDC V2–V4 and LLAC encoding and A2DP negotiation. The LHDC V5 encoder supports up to 192 kHz / 24-bit when the headphones advertise it. The virtual device supports up to 96 kHz.
+- Adaptive bitrate for LHDC V5, plus fixed intermediate targets at 525, 550, 600, 700, 750, 800, 825 and 850 kbps. Adaptive mode uses the intermediate tiers and stays within the negotiated bitrate and media packet size.
+- Offline LHDC capability and encoding checks. LHDC V5 streaming was tested with Moondrop Golden Ages 2 on Apple silicon.
+
 ## [1.1.2] - 2026-12-04
 
 This version updates the Blue Bloom audio device (driver version 10) and, if you use "Pause AirDrop and AirPlay while streaming", the optional AWDL helper (version 2). Blue Bloom prompts to update them in the menu bar panel after you open the new version, which needs an administrator password.
@@ -268,6 +278,7 @@ First public pre-release.
 - While Blue Bloom is connected, other apps can't use the headphones' microphone.
 - After Blue Bloom disconnects them, some headphones (observed with Focal Bathys) can't be reached for 20 to 35 seconds.
 
+[1.1.3]: https://github.com/Ryan83602/bluebloom-lhdc/releases/tag/v1.1.3
 [0.1.2]: https://github.com/jonathanlu98/bluebloom/releases/tag/v0.1.2
 [0.1.1]: https://github.com/jonathanlu98/bluebloom/releases/tag/v0.1.1
 [0.1.0]: https://github.com/jonathanlu98/bluebloom/releases/tag/v0.1.0

@@ -9,6 +9,10 @@ The app ships the same information as `ThirdPartyNotices.txt` (Settings › Abou
 | [`libldac`](libldac) | libldac, Sony Corporation | LDAC encoder and adaptive bitrate | Apache License 2.0 (`LICENSE`, `NOTICE`) | AOSP `platform/external/libldac` at `eeee1a3` (2025-01-10) |
 | [`sbc`](sbc) | SBC codec from AOSP `packages/modules/Bluetooth`, Broadcom Corporation | SBC encoder (the decoder is used by tests only) | Apache License 2.0 (`NOTICE`) | AOSP `system/embdrv/sbc` at `745ee92` (2025-03-17) |
 | [`libfreeaptx`](libfreeaptx) | libfreeaptx | aptX and aptX HD encoder | GNU LGPL 2.1 or later (`COPYING`) | [regularhunter/libfreeaptx](https://github.com/regularhunter/libfreeaptx) at `476e2d5` (2026-03-25) |
+| [`liblhdcv5`](liblhdcv5) | LHDC V5 Encoder | LHDC-V encoder | Apache License 2.0 with BSD FFT notices | [WillyBilly06/LHDC-V5-Encoder](https://github.com/WillyBilly06/LHDC-V5-Encoder) at `3f9d198` |
+| [`lhdc_legacy`](lhdc_legacy) | LHDC Codec Library and audio_codec_common | LHDC V2–V4 and LLAC encoders | GPL-3.0 and MIT | [bcyj/LHDC_Codes](https://github.com/bcyj/LHDC_Codes) at `e11781a`, [bcyj/audio_codec_common](https://github.com/bcyj/audio_codec_common) at `9863559` |
+
+This fork's combined app build with the LHDC Codec Library is distributed under GNU GPL version 3. Its Corresponding Source includes the Blue Bloom source, bundled third-party source, and the build definitions and scripts. The release page provides the source with the binary. The Blue Bloom source retains its MIT license. See the two LHDC directories for the exact upstream revisions, licenses and macOS build changes. [Releases](https://github.com/Ryan83602/bluebloom-lhdc/releases)
 
 ## libldac
 
@@ -27,7 +31,17 @@ The app ships the same information as `ThirdPartyNotices.txt` (Settings › Abou
 
 - Copyright (C) 2017 Aurelien Jacobs; (C) 2018–2020 Pali Rohár; (C) 2025 Hunter Wardlaw. GNU Lesser General Public License, version 2.1 or (at your option) any later version; see [`libfreeaptx/COPYING`](libfreeaptx/COPYING).
 - `freeaptx.c`, `freeaptx.h` and `COPYING` are identical to the upstream commit above.
-- Blue Bloom links libfreeaptx statically. The complete source code of libfreeaptx as used in the build is in this directory; you may modify it and rebuild Blue Bloom from source to use your modified version.
+- Blue Bloom links libfreeaptx statically. You may modify the library, rebuild Blue Bloom from the Corresponding Source to use your modifications, and reverse engineer the application to debug those modifications under LGPL 2.1.
+
+## liblhdcv5
+
+- William Ho's C port of the Android Open Source Project LHDC V5 encoder uses Apache License 2.0. The KISS FFT-based fixed-point FFT has separate BSD-3-Clause terms. [License](liblhdcv5/LICENSE) · [Notices](liblhdcv5/NOTICE)
+- The version record identifies the source commit and Blue Bloom's extensions to bitrate selection and MTU handling. [Version record](liblhdcv5/VERSION)
+
+## lhdc_legacy
+
+- The LHDC Codec Library supplies the LHDC V2–V4 and LLAC encoders under GPL-3.0. Its upstream notices and their referenced license texts are included with the source. [License](lhdc_legacy/LICENSE) · [Notices](lhdc_legacy/THIRD_PARTY_NOTICES.md) · [Version record](lhdc_legacy/VERSION)
+- The library's `audio_codec_common` dependency includes MIT-licensed shared math and ring buffers, with separate KISS FFT and Arm optimized-routines notices. [License](lhdc_legacy/audio_codec_common/LICENSE) · [Notices](lhdc_legacy/audio_codec_common/THIRD_PARTY_NOTICES.md) · [Arm notice](lhdc_legacy/audio_codec_common/math/platform/windows/NOTICE.math.txt)
 
 ## Test-only code outside this directory
 
@@ -35,4 +49,4 @@ The app ships the same information as `ThirdPartyNotices.txt` (Settings › Abou
 
 ## Trademarks
 
-LDAC is a trademark of Sony Corporation. aptX is a trademark of Qualcomm Technologies, Inc. Bluetooth is a registered trademark of Bluetooth SIG, Inc. Other names are trademarks of their respective owners. Blue Bloom is not affiliated with, endorsed by or certified by any of them.
+LDAC is a trademark of Sony Corporation. aptX is a trademark of Qualcomm Technologies, Inc. Bluetooth is a registered trademark of Bluetooth SIG, Inc. LHDC and LLAC are trademarks of Savitech Corp. This project uses those names to identify codec and device compatibility.

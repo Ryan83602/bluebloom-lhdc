@@ -382,17 +382,100 @@ static int CheckRemoteCodecCache(void) {
     return failures;
 }
 
+static int CheckLHDCNegotiation(void) {
+    // Capability elements captured from Moondrop Golden Ages 2.
+    static const uint8_t v5Capability[] = { 0x00, 0xFF, 0x3A, 0x05, 0x00, 0x00, 0x35, 0x4C, 0x35, 0x06, 0x11, 0x41, 0x00 };
+    static const uint8_t legacyCapability[] = { 0x00, 0xFF, 0x3A, 0x05, 0x00, 0x00, 0x33, 0x4C, 0x3D, 0xE8, 0xA1 };
+    NSData *v5 = [NSData dataWithBytes:v5Capability length:sizeof v5Capability];
+    NSData *legacy = [NSData dataWithBytes:legacyCapability length:sizeof legacyCapability];
+    NSArray<RemoteCodec *> *legacyModes = [A2DPCodec remoteCodecsForElement:legacy];
+    NSArray<CodecID> *legacyIDs = [legacyModes valueForKey:@"codec"];
+    BOOL valid = [legacyIDs isEqualToArray:@[CodecIDLHDCV4, CodecIDLHDCV3, CodecIDLLAC]];
+    NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:legacyModes requiringSecureCoding:YES error:nil];
+    NSArray<RemoteCodec *> *restored = [NSKeyedUnarchiver unarchivedArrayOfObjectsOfClass:RemoteCodec.class fromData:archive error:nil];
+    valid = valid && [[restored valueForKey:@"codec"] isEqualToArray:legacyIDs];
+
+    A2DPCodec *v5Codec = [A2DPCodec codecWithID:CodecIDLHDCV5];
+    valid = valid && [[v5Codec sampleRatesInCapability:v5] isEqualToArray:@[@44100, @48000, @96000, @192000]];
+    CodecOptions *options = [CodecOptions new];
+    options.presets = @{ CodecIDLHDCV5: @8, CodecIDLHDCV4: @7, CodecIDLHDCV3: @7, CodecIDLLAC: @5 };
+    const struct {
+        CodecID codec;
+        uint8_t payload[5];
+        double bitrate;
+    } configurations[] = {
+        { CodecIDLHDCV5, { 0x10, 0x02, 0x11, 0x00, 0x00 }, 1000 },
+        { CodecIDLHDCV4, { 0x14, 0x21, 0xA1 }, 400 },
+        { CodecIDLHDCV3, { 0x14, 0x21, 0x21 }, 400 },
+        { CodecIDLLAC, { 0x14, 0xA1, 0x21 }, 400 },
+    };
+    for (size_t i = 0; i < sizeof(configurations) / sizeof(configurations[0]); i++) {
+        A2DPCodec *codec = [A2DPCodec codecWithID:configurations[i].codec];
+        NSData *element = i == 0 ? v5 : legacy;
+        CodecConfiguration *configuration = [codec configurationForCapability:element sampleRate:48000 options:options];
+        NSMutableData *expected = [NSMutableData dataWithBytes:element.bytes length:8];
+        [expected appendBytes:configurations[i].payload length:element.length - expected.length];
+        valid = valid && [configuration.element isEqualToData:expected] &&
+                configuration.bitsPerSample == 24 && configuration.nominalKbps == configurations[i].bitrate;
+    }
+    NSMutableData *v5Cap16 = [v5 mutableCopy];
+    uint8_t *bytes = v5Cap16.mutableBytes;
+    bytes[9] = 0xD4;  // 16-bit only, with the advertised range pinned to 400 kbps
+    CodecConfiguration *v5Config16 = [v5Codec configurationForCapability:v5Cap16 sampleRate:48000 options:options];
+    valid = valid && v5Config16.bitsPerSample == 16 && v5Config16.nominalKbps == 400 &&
+            [v5Config16.parameters[@"minQuality"] intValue] == 5;
+    bytes[10] &= ~0x10; // no supported frame duration
+    valid = valid && [v5Codec configurationForCapability:v5Cap16 sampleRate:48000 options:options] == nil;
+
+    printf("LHDC negotiation: %s\n", valid ? "passed" : "failed");
+    return valid ? 0 : 1;
+}
+
+static int CheckLHDCAdaptiveBitrate(void) {
+    A2DPCodec *codec = [A2DPCodec codecWithID:CodecIDLHDCV5];
+    NSData *capability = codec.fullCapabilityElement;
+    CodecOptions *options = [CodecOptions new];
+    options.deviceAddress = @"codectest-lhdc-abr";
+    options.maxKbps = @{ CodecIDLHDCV5: @500 };
+    CodecConfiguration *adaptive = [codec configurationForCapability:capability sampleRate:96000 options:options];
+    NSString *error = nil;
+    id<A2DPEncoder> encoder = [codec encoderForConfiguration:adaptive outMTU:679 options:options error:&error];
+    BOOL valid = adaptive.nominalKbps == 500 && encoder.bitrateKbps == 400;
+    for (int i = 0; i < 2; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:6];
+    valid = valid && encoder.bitrateKbps == 256;
+    for (int i = 0; i < 240; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
+    valid = valid && encoder.bitrateKbps == 500;
+
+    [encoder tickAdaptiveBitrate:0.04 queueDepth:3];
+    [encoder tickAdaptiveBitrate:0.01 queueDepth:0];
+    valid = valid && encoder.bitrateKbps == 500;
+
+    options.maxKbps = @{ CodecIDLHDCV5: @860 };
+    CodecConfiguration *higherCap = [codec configurationForCapability:capability sampleRate:96000 options:options];
+    valid = valid && higherCap.nominalKbps == 850 && [encoder applyConfiguration:higherCap];
+    for (int i = 0; i < 240; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
+    valid = valid && encoder.bitrateKbps == 850;
+
+    options.presets = @{ CodecIDLHDCV5: @4 };  // Saved 320 kbps fixed preset.
+    CodecConfiguration *fixed = [codec configurationForCapability:capability sampleRate:96000 options:options];
+    valid = valid && [fixed.element isEqualToData:adaptive.element] && [encoder applyConfiguration:fixed];
+    for (int i = 0; i < 4; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:6];
+    valid = valid && encoder.bitrateKbps == 320 && error == nil;
+    printf("LHDC adaptive bitrate (400 → 256 → 500 → 850, fixed 320): %s\n", valid ? "passed" : "failed");
+    return valid ? 0 : 1;
+}
+
 static int RunCodecTest(NSArray<NSString *> *arguments) {
     uint16_t mtu = (uint16_t)([OptionValue(arguments, @"--mtu") intValue] ?: 895);
     CodecOptions *options = OptionsFromArguments(arguments);
-    int failures = CheckRateRules() + CheckRemoteCodecCache();
+    int failures = CheckRateRules() + CheckRemoteCodecCache() + CheckLHDCNegotiation() + CheckLHDCAdaptiveBitrate();
     printf("Media channel MTU %u; compiled-in codecs: ", mtu);
     for (A2DPCodec *codec in [A2DPCodec allCodecs]) printf("%s ", codec.displayName.UTF8String);
     printf("\n");
     // Run each codec through its own declared full-capability element (A2DPCodec fullCapabilityElement)
     for (A2DPCodec *codec in [A2DPCodec allCodecs]) {
         NSData *element = codec.fullCapabilityElement;
-        if ([A2DPCodec codecForElement:element] != codec) {
+        if (![codec matchesElement:element]) {
             printf("%-14s failed: full-capability element is not recognized as this codec\n", codec.displayName.UTF8String);
             failures++;
             continue;

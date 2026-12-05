@@ -37,7 +37,7 @@
   "Audio Device": "音訊裝置",
   "Automatic": "自動",
   "Automatic (best available)": "自動（最佳可用）",
-  "Automatic: Blue Bloom takes over when the headphones support a better codec than macOS (LDAC or aptX). Otherwise macOS keeps them.": "自動：耳機支援比 macOS 更好的編碼（LDAC 或 aptX）時由 Blue Bloom 接管，否則仍由 macOS 連線。",
+  "Automatic mode lets Blue Bloom take over when it can use a better codec than macOS.": "在自動模式下，Blue Bloom 能使用比 macOS 更高品質的編碼時會接管連線。",
   "Balanced · %@": "平衡 · %@",
   "Battery": "電量",
   "Before you start, here's what Blue Bloom does on your Mac.": "開始之前，先了解 Blue Bloom 會在你的 Mac 上做什麼。",

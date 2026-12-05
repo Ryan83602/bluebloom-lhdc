@@ -151,8 +151,9 @@ struct CodecsPane: View {
                         }
                     } label: {
                         Text("\(codec.displayName) quality")
-                        if presets.contains(where: \.isAdaptive) {
-                            if settings.preset(for: codec)?.isHighestFixed(in: presets) == true {
+                        if let adaptive = presets.first(where: \.isAdaptive) {
+                            if let current = settings.preset(for: codec), current.isHighestFixed(in: presets),
+                               adaptive.kbps >= current.kbps, adaptive.kbps44 >= current.kbps44 {
                                 Text("A fixed rate has no room to step down: on a busy Bluetooth link, for example while Wi-Fi is active, the sound can drop out. Adaptive uses this rate whenever the link allows.")
                             } else {
                                 Text("Adaptive lowers the bitrate when the link gets congested, then climbs back.")
@@ -323,7 +324,7 @@ struct DevicesPane: View {
             Section {
                 Button("Open Bluetooth Settings…") { model.openBluetoothSettings() }
             } footer: {
-                Text("Automatic: Blue Bloom takes over when the headphones support a better codec than macOS (LDAC or aptX). Otherwise macOS keeps them.")
+                Text("Automatic mode lets Blue Bloom take over when it can use a better codec than macOS.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -338,7 +339,7 @@ struct DeviceSettingsSection: View {
 
     var body: some View {
         let record = model.devices.record(device.address)
-        let supported = model.settings.codecPriority.filter(Set(record.codecs.compactMap(\.codec)).contains)
+        let supported = model.availableCodecs(for: record)
         Section {
             Picker(selection: Binding(get: { record.mode }, set: { model.setMode($0, for: device.address) })) {
                 Text("Automatic").tag(DeviceMode.automatic)
@@ -347,7 +348,7 @@ struct DeviceSettingsSection: View {
             } label: {
                 Text("Connection")
             }
-            Picker(selection: Binding(get: { record.preferredCodec }, set: { model.setPreferredCodec($0, for: device.address) })) {
+            Picker(selection: Binding(get: { record.availablePreferredCodec }, set: { model.setPreferredCodec($0, for: device.address) })) {
                 Text("Automatic (best available)").tag(CodecID?.none)
                 ForEach(supported, id: \.self) { codec in
                     Text(verbatim: CodecInfo.of(codec).name).tag(CodecID?.some(codec))
@@ -356,14 +357,14 @@ struct DeviceSettingsSection: View {
                 Text("Preferred codec")
             }
             .disabled(supported.isEmpty)
-            // Records are re-identified against the current registry when read (RemoteCodec): implemented codecs show a badge, the rest show the codec ID (e.g. D7/AD)
-            let unsupported = record.codecs.filter { $0.codec == nil }.map(\.name)
+            let available = record.availableCodecIDs
+            let unsupported = record.codecs.filter { $0.codec.map(available.contains) != true }.map(\.name)
             LabeledContent {
                 if record.codecs.isEmpty {
                     Text("Detected on first connection").foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 4) {
-                        ForEach(record.codecs.compactMap(\.codec), id: \.self) { codec in
+                        ForEach(supported, id: \.self) { codec in
                             CodecBadge(codec: codec, compact: true)
                         }
                         ForEach(unsupported, id: \.self) { name in
@@ -556,7 +557,7 @@ struct AboutPane: View {
         VStack(spacing: 18) {
             VStack(spacing: 6) {
                 BloomMark(size: 64)
-                Text(verbatim: "Blue Bloom").font(.title2.weight(.semibold)).padding(.top, 4)
+                Text(verbatim: "Blue Bloom · LHDC").font(.title2.weight(.semibold)).padding(.top, 4)
                 Text("Version \(AppModel.appVersion) (\(AppModel.appBuild))")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -606,7 +607,8 @@ struct AboutPane: View {
                 }
             }
             VStack(spacing: 6) {
-                Text(verbatim: "© 2026 Blue Bloom contributors · MIT License")
+                Text(verbatim: "Blue Bloom · Jonathan Lu (@jonathanlu98) · MIT")
+                Text(verbatim: "Blue Bloom LHDC · Ryan83602 · GPL-3.0")
                 Text("Blue Bloom only connects to GitHub to check for updates (can be turned off in General settings). It collects no data; its log stays on this Mac.")
                 Text(verbatim: Self.trademarks).foregroundStyle(.tertiary)
             }
