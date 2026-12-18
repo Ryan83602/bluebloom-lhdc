@@ -145,6 +145,8 @@ static NSInteger LhdcSelectQuality(NSArray<CodecPreset *> *presets, NSInteger pr
         [CodecPreset presetWithID:600 kbps:600 kbps44:600],
         [CodecPreset presetWithID:550 kbps:550 kbps44:550],
         [CodecPreset presetWithID:525 kbps:525 kbps44:525],
+        // 510 kbps is the largest single frame whose packet (348 + 18 bytes) still fits a 3-slot 2-DH3 packet (367 bytes)
+        [CodecPreset presetWithID:510 kbps:510 kbps44:510],
         [CodecPreset presetWithID:kLhdcQuality500 kbps:500 kbps44:480],
         [CodecPreset presetWithID:kLhdcQuality400 kbps:400 kbps44:400],
         [CodecPreset presetWithID:kLhdcQuality320 kbps:320 kbps44:320],

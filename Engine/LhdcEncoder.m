@@ -158,6 +158,8 @@ static NSUInteger FirstTierAtMost(NSArray<NSNumber *> *bitrates, double ceiling)
     BitrateAdapter *adapter = _adapter;
     NSArray<NSNumber *> *bitrates = _adaptiveBitrates;
     if (!adapter || _adaptiveMinimum != minimum) {
+        // The replacement reads the lockout state by key when it is created: store the current one first
+        [adapter saveGuard];
         NSUInteger belowFloor = FirstTierAtMost(_mtuBitrates, (double)minimum - 1);
         NSUInteger count = belowFloor == NSNotFound ? _mtuBitrates.count : belowFloor;
         bitrates = [_mtuBitrates subarrayWithRange:NSMakeRange(0, count)];
@@ -167,6 +169,17 @@ static NSUInteger FirstTierAtMost(NSArray<NSNumber *> *bitrates, double ceiling)
         adapter = [[BitrateAdapter alloc] initWithName:@"LHDC-V" tierKbps:bitrates
                                            startTier:(int)MAX(topTier, startTier) key:_guardKey];
         adapter.raiseInterval = 4;
+        // Measured on realme Buds Air8 (18 Dec 2026): with 4 s raises the link showed a tier failing 4 to 10 s after the raise,
+        // outside the default 3 s window, so nothing was ever locked out and the bitrate sawed 525 ↔ 850 every 30 s; and each
+        // fall cascaded 850 → 825 → 800 → 700 → 550 → 510 → 400 in 2.5 s because one tier saves only a few percent
+        adapter.probeFailInterval = 12;
+        adapter.dropFraction = 0.80;
+        adapter.dropTwoFraction = 0.65;
+        adapter.dropInterval = 1.0;
+        adapter.emergencyDepth = 10;
+        adapter.recoverInterval = 2;
+        adapter.backoffPerTier = YES;
+        adapter.backoffCap = 120;
     }
     int targetTier = MAX(adapter.tier, (int)topTier);
     if (![self setEncodingBitrate:bitrates[targetTier].unsignedIntValue]) return NO;

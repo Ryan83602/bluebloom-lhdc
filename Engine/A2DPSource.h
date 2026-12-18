@@ -6,6 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
 #import "A2DPCodec.h"
+#import "MediaStreamer.h"
+#import "NativeWarmup.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -36,6 +38,23 @@ typedef NS_ENUM(NSInteger, CodecFallbackReason) {
     CodecFallbackEndpointBusy,        // The headphone endpoint is already in use
 };
 
+// How a session got the headphones' link
+typedef NS_ENUM(NSInteger, SourceTakeoverMethod) {
+    SourceTakeoverNone,     // No link yet
+    SourceTakeoverInPlace,  // Forced macOS off the link it had and used that link (takeOverInPlace)
+    SourceTakeoverPassive,  // Grabbed the channels as the headphones connected by themselves, without a forced disconnect
+    SourceTakeoverPaged,    // Grabbed the channels while a connection we asked for was set up
+};
+
+typedef struct {
+    SourceTakeoverMethod method;
+    ACLWarmupState warmup;  // The inherit-acl-priority experiment (NativeWarmup); only in place
+    double warmupMs;        // What the warmup added before the forced disconnect; 0 when there was none
+} SourceTakeover;
+
+// For logs and diagnostics, e.g. "in-place, ACL warmup succeeded (162 ms)"
+NSString *SourceTakeoverDescription(SourceTakeover takeover);
+
 // Session exit codes
 enum {
     SourceExitHandedToSystem = 10,  // Headphones handed back to macOS as decided by takeoverDecider
@@ -45,6 +64,7 @@ enum {
     SourceExitHeadsetBusy = 11,
     SourceExitRetryNow = 12,        // User clicked "Retry Now": end the current session and start a new one immediately
     SourceExitStallRecovery = 14,   // Media channel stalled and headphones did not answer ABORT: force baseband disconnect and reconnect actively
+    SourceExitRelink = 15,          // An experiment that only counts on a new link changed: the link was dropped, connect again
 };
 
 // UID of the virtual device, matches kDeviceUID in Driver/BlueBloomDevice.c
@@ -63,16 +83,28 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device);
 @property (nonatomic, copy) CodecOptions *options;
 // YES: don't ask bluetoothd to connect, wait until the link comes up by itself (the headphones power on and connect to this Mac,
 // or bluetoothd reconnects after the link dropped) and grab the channels then; a link that is already up is left alone until
-// it goes down. Only that one round: if the grab fails the session ends without forcing a disconnect or paging, and the
-// headphones stay connected to macOS. (Bathys keeps the link through a power cycle and reconnects A2DP on it to macOS; the
-// user takes it over with connectNow)
+// it goes down. With inherit-acl-priority enabled (and skipPassiveWarmup NO), waits for macOS to connect native A2DP first
+// and takes that link over in place; if that in-place takeover fails after forcing macOS off the link (ACL dropped or grabbing
+// on the link failed), sets passiveWarmupDroppedLink so the next passive round falls back once to direct grabbing
+// (skipPassiveWarmup) instead of repeating a forced-disconnect loop. Otherwise grabs the channels directly for that one round:
+// if the grab fails the session ends without forcing a disconnect or paging, and the headphones stay connected to macOS.
+// (Bathys keeps the link through a power cycle and reconnects A2DP on it to macOS; the user takes it over with connectNow)
 @property (nonatomic) BOOL waitForLink;
+// With waitForLink: skip waiting for macOS native A2DP and grab the channels directly for this session (set for one round
+// after a passive in-place takeover failed, to avoid a reconnect-disconnect loop)
+@property (nonatomic) BOOL skipPassiveWarmup;
 // With waitForLink: if the link is up when the session starts, release it once (unless macOS has the headphones' audio); set
 // after a session whose headphones left (headphonesLeft), since bluetoothd keeps that link up
 @property (nonatomic) BOOL releaseLingeringLink;
+// The session before this one dropped the link to rebuild it (relinkWithReason:): let macOS connect the headphones' audio
+// first and take that link over in place, also when the link is already coming back by itself
+@property (nonatomic) BOOL relinking;
 // After the session ended: the headphones closed the stream and every other channel of ours while it was established, as when
 // they power off
 @property (nonatomic, readonly) BOOL headphonesLeft;
+// After the session ended: a passive in-place takeover failed after forcing macOS off the link (ACL dropped or grabbing on the
+// link failed), so the next passive round should fall back to direct grabbing once (skipPassiveWarmup)
+@property (nonatomic, readonly) BOOL passiveWarmupDroppedLink;
 // Change options while streaming (e.g. the user switched codec): if the chosen codec or its parameters change, close the stream and reconfigure without disconnecting the headphones
 - (void)updateOptions:(CodecOptions *)options;
 // Desired sample rate (the source track's sample rate or a value fixed by the user); 0 means use the capture source's current sample rate.
@@ -91,6 +123,22 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device);
 // Captured audio thrown away because the link could not carry it in time, in seconds, counted since the capture started (it
 // starts again with a new session); what is heard as dropouts. 0 without live capture
 @property (nonatomic, readonly) double droppedSeconds;
+// Write blocking statistics of the current stream (MediaStreamer blockStats; they start again when the stream is rebuilt).
+// All zero, with send buffer sizes -1, when there is no stream
+@property (nonatomic, readonly) MediaStreamerBlockStats writeBlockStats;
+// The current session caps media packets to 2-DH3 for a Bluetooth LE pointer on the radio (Coexistence.h)
+@property (nonatomic, readonly) BOOL shortPacketsActive;
+// Effective outgoing MTU handed to the encoder (0 when there is no stream)
+@property (nonatomic, readonly) uint16_t effectiveMTU;
+// Outgoing MTU of the media channel itself (0 when there is no stream)
+@property (nonatomic, readonly) uint16_t channelMTU;
+// How this session got the link, and whether the inherit-acl-priority warmup ran
+@property (nonatomic, readonly) SourceTakeover takeover;
+// The short-packets experiment changed: apply the effective MTU to the running encoder in place. Nothing without a stream
+- (void)shortPacketsChanged;
+// Close the stream, drop the link, wait until it is really down (so nothing set on it survives) and end with
+// SourceExitRelink. Returns NO, doing nothing, while no link has been taken over yet or the session is already ending
+- (BOOL)relinkWithReason:(NSString *)reason;
 // Ahead of radio activity known to be coming: an adaptive bitrate holds one tier lower for this long (codecs with BitrateAdapter,
 // and LDAC's own adaptive bitrate). Nothing when not streaming or at a fixed bitrate
 - (void)braceFor:(double)seconds;

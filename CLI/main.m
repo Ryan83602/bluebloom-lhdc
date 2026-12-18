@@ -456,6 +456,31 @@ static int CheckLHDCAdaptiveBitrate(void) {
     for (int i = 0; i < 240; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
     valid = valid && encoder.bitrateKbps == 850;
 
+    // One fall instead of a cascade: a backlog of 6 packets at 850 goes straight to the first tier at or below 65% (550).
+    // 850 had held for a long time, so it is not locked out
+    for (int i = 0; i < 2; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:6];
+    BOOL steady = encoder.bitrateKbps == 550;
+    // Back to the tier it fell from at 2 s per tier (six raises, 12 s), not 4 s
+    for (int i = 0; i < 50; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
+    steady = steady && encoder.bitrateKbps == 850;
+    // The failure measured on realme Buds Air8: a backlog 5 s after the raise, outside the default 3 s window.
+    // 5 packets fall to the first tier at or below 80% (600), and 850 is locked out for 30 s
+    for (int i = 0; i < 18; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
+    [encoder tickAdaptiveBitrate:0.25 queueDepth:5];
+    steady = steady && encoder.bitrateKbps == 600;
+    // Still 825 at 29.75 s after the failure, 850 again at 30 s exactly
+    for (int i = 0; i < 119; i++) [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
+    steady = steady && encoder.bitrateKbps == 825;
+    [encoder tickAdaptiveBitrate:0.25 queueDepth:0];
+    steady = steady && encoder.bitrateKbps == 850;
+    // Emergency: the cut to 550 was not enough, 0.25 s later the backlog has doubled, so it drops again without waiting 1 s
+    [encoder tickAdaptiveBitrate:0.25 queueDepth:6];
+    steady = steady && encoder.bitrateKbps == 550;
+    [encoder tickAdaptiveBitrate:0.25 queueDepth:12];
+    steady = steady && encoder.bitrateKbps == 320;
+    printf("LHDC steady bitrate (one fall, 2 s recovery, late failure locks 850 out 30 s, emergency drop): %s\n", steady ? "passed" : "failed");
+    valid = valid && steady;
+
     options.presets = @{ CodecIDLHDCV5: @4 };  // Saved 320 kbps fixed preset.
     CodecConfiguration *fixed = [codec configurationForCapability:capability sampleRate:96000 options:options];
     valid = valid && [fixed.element isEqualToData:adaptive.element] && [encoder applyConfiguration:fixed];

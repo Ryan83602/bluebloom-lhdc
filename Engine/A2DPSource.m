@@ -7,6 +7,7 @@
 #import "BBLog.h"
 #import "A2DPProtocol.h"
 #import "ClassicXPC.h"
+#import "Coexistence.h"
 #import "MediaStreamer.h"
 #import "AvrcpController.h"
 #import "HandsfreeGateway.h"
@@ -20,7 +21,8 @@ static const double kRequestTimeout = 5;
 // When the media channel is stalled (baseband flow-off / DSP deadlock), our Classic L2CAP queue has non-flushable TX packets
 // ahead of ABORT, so ABORT either gets answered right away or never leaves the controller: fail fast and force a fresh link
 static const double kStallAbortTimeout = 1.5;
-// How often to check whether Wi-Fi switched between 2.4 GHz and 5 GHz while streaming (to cap/uncap effective MTU to 2-DH5)
+// How often to check whether Wi-Fi switched between 2.4 GHz and 5 GHz while streaming (to cap/uncap effective MTU to 2-DH5),
+// and whether a Bluetooth LE pointer is connected (Coexistence.h: slow adaptive bitrate recovery, 2-DH3 packets where the codec allows)
 static const double kWiFiCheckInterval = 5.0;
 // Grabbing the signaling channel: one request at a time, sent every 40ms from the next free session (overlapping requests on
 // the same session get 1803 "Already connected" from bluetoothd) until we win or time out. Before the link is up a request is
@@ -32,6 +34,10 @@ static const double kWiFiCheckInterval = 5.0;
 // A request unanswered this long no longer holds back the next one
 static const NSUInteger kRaceSessions = 6;
 static const double kRaceInterval = 0.04;
+// Once streaming with the AVRCP and HFP channels held (or given up on for now), nothing needs a 40 ms reaction: tick at this
+// interval instead. Before, the 40 ms timer woke the main thread 25 times a second for the whole session. A channel we held
+// that drops gets the 40 ms race again, so macOS cannot take it back first (review of PR #13, 2026-12-10)
+static const double kRaceIdleInterval = 0.5;
 static const double kSignalRequestStuckSeconds = 2;
 // Result of a channel request when there is no link: bluetoothd refuses it itself within about a millisecond, nothing goes over the air
 static const int kNoLinkResult = 1804;
@@ -56,6 +62,12 @@ static const double kRoundTimeout = 6;
 // until macOS's audio devices for the headphones are gone: their unpublishing came in the same millisecond as macOS's AVDTP
 // signaling channel closing, and requests made before that got a fake signaling channel once (that teardown took 276 ms)
 static const double kTakeoverMaxWaitSeconds = 0.8;
+// With the inherit-acl-priority experiment, the warmup's silence goes on after the forced disconnect until macOS's audio devices
+// for the headphones are gone, at most this long: by then bluetoothd is closing the stream (which takes 50–280 ms), and the
+// output stopping no longer makes it suspend the stream and lower the link's priority (NativeWarmup)
+static const double kWarmupReleaseSeconds = 0.3;
+// Dropping the link to rebuild it: bluetoothd keeps a link up to 2 s after a forced disconnect; go on after this long anyway
+static const double kRelinkMaxWaitSeconds = 5;
 // A fake signaling channel on a link taken over in place: give it up and request again on the same link (2026-11-04 23:57:33:
 // the first channel never answered DISCOVER; a second request on that link got a real one)
 static const NSUInteger kInPlaceSignalRetries = 2;
@@ -212,6 +224,8 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
     uint8_t _handsfreeChannel;
     HandsfreeGateway *_gateway;
     BOOL _handsfreeLost;
+    BOOL _handsfreeGrabbed;           // Held at some point since the last reset
+    uint64_t _handsfreeDroppedTicks;  // When the HFP channel we held last closed
     NSUInteger _handsfreeAttempts;
     NSUInteger _handsfreeBusyStreak;
     uint64_t _handsfreeLookupTicks;
@@ -233,6 +247,7 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
     ClassicSession *_mediaSession;
     ClassicSession *_signalSession;
     dispatch_source_t _raceTimer;
+    BOOL _raceTimerIdle;
     NSUInteger _round;
     uint64_t _roundDeadline;
     uint64_t _roundStartTicks;
@@ -242,9 +257,17 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
     BOOL _inPlace;                  // This round took over the link macOS had instead of paging (takeOverInPlace)
     NSUInteger _inPlaceRetries;     // Fake signaling channels given up on that link
     uint64_t _takeoverTicks;        // When the forced disconnect of a takeover was sent
+    NSUInteger _takeoverGeneration; // Changes with every takeover and when the session stops: delayed steps of an older one do nothing
+    NativeWarmup *_warmup;          // Plays silence through macOS's output until macOS is off the link; nil otherwise
+    SourceTakeover _takeover;
     uint64_t _systemLinkTicks;      // When the link came up while macOS connects first (waitForSystemConnection); 0 means not yet
+    uint64_t _systemAudioReadyTicks; // When macOS's music output first appeared during waitForSystemConnection; 0 means not yet
+    NSUInteger _systemWaitGeneration; // Changes whenever a system-connection wait starts or ends: stale polls do nothing
+    BOOL _systemWaitPaged;          // Whether an active waitForSystemConnection has already sent connectDevice:
     BOOL _passiveRound;            // This round waits for the link to come up by itself (waitForLink)
     BOOL _awaitingLinkDown;         // A passive round has not seen the link down yet (or found it up) and waits for that
+    BOOL _passiveFallbackToRace;    // A passive system-first wait timed out without a system audio device and fell back to grabbing
+    BOOL _passiveLinkConfirmed;     // A passive system-first wait has observed linkState == 2 at least once
     BOOL _linkStateKnown;
     uint64_t _linkDownTicks;        // When a passive round last saw the link down
     uint64_t _linkPollTicks;        // When a passive round last asked bluetoothd about the link
@@ -299,6 +322,7 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
     uint64_t _suspendedTicks;
     uint64_t _streamingSinceTicks;
     BOOL _wifi24GHz;
+    BOOL _bleHIDCoex;             // a Bluetooth LE pointer shares the radio (A2DPBLEHIDCoexActiveCached at the last check)
     uint16_t _encoderMTU;
     uint64_t _lastWiFiCheckTicks;
     BOOL _testFinished;
@@ -460,17 +484,47 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     }
     __weak typeof(self) weakSelf = self;
     _raceSessions[0].peerConnectedHandler = ^(NSUUID *device) {
-        typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        // Also received when other headphones connect to the Mac; without a device UUID, treat it as the target (old behavior)
-        if (device && ![device isEqual:strongSelf->_uuid]) return;
-        [strongSelf linkReady:@"session 0 received device-connected event"];
+        [weakSelf handlePeerConnected:device];
     };
     _raceTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(_raceTimer, DISPATCH_TIME_NOW, (uint64_t)(kRaceInterval * NSEC_PER_SEC), NSEC_PER_MSEC);
     dispatch_source_set_event_handler(_raceTimer, ^{ [weakSelf raceTick]; });
     dispatch_resume(_raceTimer);
     [self startRoundPagingAfter:_waitForLink ? -1 : 0];
+}
+
+- (BOOL)shouldUsePassiveSystemFirst {
+    return _passiveRound && !_passiveFallbackToRace && [BBExperiments shared].inheritACLPriority && !_skipPassiveWarmup;
+}
+
+- (void)handlePeerConnected:(nullable NSUUID *)device {
+    if (_stopping) return;
+    if (_passiveRound && _state == SourceStateConnecting && !_awaitingLinkDown && [self shouldUsePassiveSystemFirst]) {
+        // Strict UUID match in passive system-first mode: another device's event (or one without a UUID) must not leave standby
+        if (!device || ![device isEqual:_uuid]) return;
+        [self beginPassiveSystemConnection:@"session 0 received device-connected event"];
+        return;
+    }
+    // Also received when other headphones connect to the Mac; without a device UUID, treat it as the target (old behavior)
+    if (device && ![device isEqual:_uuid]) return;
+    [self linkReady:@"session 0 received device-connected event"];
+}
+
+- (void)beginPassiveSystemConnection:(NSString *)reason {
+    if (_stopping || _state != SourceStateConnecting || !_passiveRound || _awaitingLinkDown) return;
+    uint64_t now = mach_absolute_time();
+    _roundStartTicks = now;
+    _systemLinkTicks = now;
+    _systemAudioReadyTicks = 0;
+    _systemWaitPaged = NO;
+    _passiveLinkConfirmed = NO;
+    _state = SourceStateReconnecting;
+    [self updateRaceTimerRate];
+    BBLog(@"Round %lu/%lu: the headphones connected to this Mac (%@), waiting for macOS to connect their audio first",
+          (unsigned long)_round, (unsigned long)kRaceRounds, reason);
+    [self reportStatus:LinkStatusConnecting];
+    NSUInteger generation = ++_systemWaitGeneration;
+    [self waitForSystemConnection:generation];
 }
 
 // The only chance to grab is while macOS is setting up A2DP (just after the link comes up, or colliding with macOS opening
@@ -485,9 +539,17 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
 - (void)startRoundPagingAfter:(double)pageDelay {
     _round++;
     _state = SourceStateConnecting;
+    [self updateRaceTimerRate];
     _passiveRound = pageDelay < 0;
     _awaitingLinkDown = _passiveRound;
+    _passiveFallbackToRace = NO;
+    _passiveLinkConfirmed = NO;
     _linkStateKnown = NO;
+    _linkPollTicks = 0;
+    _systemLinkTicks = 0;
+    _systemAudioReadyTicks = 0;
+    _systemWaitPaged = NO;
+    _systemWaitGeneration++;
     // The round timer starts when the link comes up; until then a round that paged gives up after kLinkWaitTimeout, and a
     // passive round waits without limit
     _roundDeadline = 0;
@@ -506,7 +568,10 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     [self reportStatus:LinkStatusConnecting];
     if (_round == 1 && pageDelay == 0) {
         int64_t linkState = [_raceSessions[0] linkStateForAddress:_address];
-        if (linkState == 2 && [_audioGuard systemHasHeadphonesDevice]) {
+        BOOL inheritPriority = [BBExperiments shared].inheritACLPriority;
+        BOOL hasDevice = [_audioGuard systemHasHeadphonesDevice];
+        BOOL hasMusic = hasDevice && [_audioGuard systemHasHeadphonesMusicOutput];
+        if (linkState == 2 && hasDevice && !((_relinking || inheritPriority) && !hasMusic)) {
             // macOS has the headphones' audio on the current link: requests on it while macOS holds it only get stuck or
             // bounced (AN01, GitHub issue #2, answered none of them; Bathys refused them, or accepted and closed them right
             // away, 2026-10-19 00:38:52), and paging again brings bluetoothd's round of connections back. Take it over in place
@@ -514,12 +579,17 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
             [self takeOverInPlace];
             return;
         }
-        if (linkState == 0) {
-            BBLog(@"Asking macOS to connect the headphones first, then taking the link over from it");
+        if (linkState == 0 || _relinking || (inheritPriority && (linkState == 1 || linkState == 2))) {
+            BOOL shouldPage = _relinking || (linkState != 2);
+            BBLog(@"%@", shouldPage ? @"Asking macOS to connect the headphones first, then taking the link over from it"
+                                    : @"Waiting for macOS to finish connecting the headphones' audio, then taking the link over from it");
             _state = SourceStateReconnecting;
             _systemLinkTicks = 0;
-            [_raceSessions[0] connectDevice:_uuid];
-            [self waitForSystemConnection];
+            _systemAudioReadyTicks = 0;
+            _systemWaitPaged = shouldPage;
+            if (shouldPage) [_raceSessions[0] connectDevice:_uuid];
+            NSUInteger generation = ++_systemWaitGeneration;
+            [self waitForSystemConnection:generation];
             return;
         }
     }
@@ -538,26 +608,101 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     });
 }
 
-// See kTakeoverMaxWaitSeconds. A link that goes down meanwhile falls back to paging (startRoundAfterDisconnect)
+// See kTakeoverMaxWaitSeconds. A link that goes down meanwhile falls back to paging (startRoundAfterDisconnect).
+// With the inherit-acl-priority experiment the forced disconnect waits for the warmup (NativeWarmup); whatever goes wrong with
+// the warmup, the takeover goes on as without it
 - (void)takeOverInPlace {
     _state = SourceStateReconnecting;
-    _takeoverTicks = mach_absolute_time();
-    [_raceSessions[0] cancelConnection:_uuid];
-    [self takeOverWhenSystemGone];
+    _systemWaitGeneration++;
+    NSUInteger generation = ++_takeoverGeneration;
+    [self releaseWarmup];
+    _takeover = (SourceTakeover){ .method = SourceTakeoverInPlace, .warmup = ACLWarmupNone };
+    if (![BBExperiments shared].inheritACLPriority) {
+        [self forceSystemOffLink:generation];
+        return;
+    }
+    AudioObjectID output = [_audioGuard musicOutputDevice];
+    if (output == kAudioObjectUnknown) {
+        BBLog(@"ACL priority warmup: skipped, macOS has no A2DP output for the headphones");
+        _takeover.warmup = ACLWarmupSkipped;
+        [self forceSystemOffLink:generation];
+        return;
+    }
+    _warmup = [[NativeWarmup alloc] initWithDevice:output];
+    __weak typeof(self) weakSelf = self;
+    [_warmup startThen:^(ACLWarmupState state, NSString *reason) { [weakSelf warmup:generation ended:state reason:reason]; }];
 }
 
-- (void)takeOverWhenSystemGone {
-    if (_stopping || _state != SourceStateReconnecting) return;
+- (void)warmup:(NSUInteger)generation ended:(ACLWarmupState)state reason:(NSString *)reason {
+    if (_stopping || generation != _takeoverGeneration || _state != SourceStateReconnecting) return;
+    double silence = _warmup.silenceMs, elapsed = _warmup.elapsedMs;
+    _takeover.warmup = state;
+    _takeover.warmupMs = elapsed;
+    // First the disconnect, with the silence still playing: stopping it before makes bluetoothd lower the priority again
+    [self forceSystemOffLink:generation];
+    if (state == ACLWarmupSucceeded) {
+        BBLog(@"ACL priority warmup: streamed %.0f ms silence to native A2DP before forced disconnect (output started in %.0f ms)", silence, elapsed - silence);
+    } else {
+        BBLog(@"ACL priority warmup: failed after %.0f ms (%@), forced the disconnect without it", elapsed, reason);
+    }
+}
+
+- (void)releaseWarmup {
+    [_warmup stop];
+    _warmup = nil;
+}
+
+- (void)forceSystemOffLink:(NSUInteger)generation {
+    _takeoverTicks = mach_absolute_time();
+    [_raceSessions[0] cancelConnection:_uuid];
+    [self takeOverWhenSystemGone:generation];
+}
+
+- (void)takeOverWhenSystemGone:(NSUInteger)generation {
+    if (_stopping || generation != _takeoverGeneration || _state != SourceStateReconnecting) return;
     double waited = BBTicksToSeconds(mach_absolute_time() - _takeoverTicks);
-    if ([_raceSessions[0] linkStateForAddress:_address] != 2) {
+    int64_t linkState = [_raceSessions[0] linkStateForAddress:_address];
+    if (linkState < 0) {
+        if (waited >= kWarmupReleaseSeconds) [self releaseWarmup];
+        if (waited < kTakeoverMaxWaitSeconds) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf takeOverWhenSystemGone:generation]; });
+            return;
+        }
+        [self releaseWarmup];
+    } else if (linkState != 2) {
+        if (_passiveRound) {
+            if (linkState != 0 && waited < kTakeoverMaxWaitSeconds) {
+                if (waited >= kWarmupReleaseSeconds) [self releaseWarmup];
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf takeOverWhenSystemGone:generation]; });
+                return;
+            }
+            [self releaseWarmup];
+            if (_takeover.warmup == ACLWarmupSucceeded) {
+                BBLog(@"ACL priority warmup: lost with the link");
+                _takeover.warmup = ACLWarmupFailed;
+            }
+            BBLog(@"The link went down %.0f ms into the passive takeover (bluetoothd state %lld), ending without paging (next reconnect will grab directly)", waited * 1000, linkState);
+            _passiveWarmupDroppedLink = YES;
+            _takeover.warmup = ACLWarmupFailed;
+            [self stopWithReason:@"The link went down during passive in-place takeover" exitCode:2];
+            return;
+        }
+        [self releaseWarmup];
+        if (_takeover.warmup == ACLWarmupSucceeded) {
+            BBLog(@"ACL priority warmup: lost with the link");
+            _takeover.warmup = ACLWarmupFailed;
+        }
         BBLog(@"The link went down %.0f ms into the takeover, connecting again", waited * 1000);
         [self startRoundAfterDisconnect:0];
         return;
     }
     BOOL gone = ![_audioGuard systemHasHeadphonesDevice];
+    if (gone || waited >= kWarmupReleaseSeconds) [self releaseWarmup];
     if (!gone && waited < kTakeoverMaxWaitSeconds) {
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf takeOverWhenSystemGone]; });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf takeOverWhenSystemGone:generation]; });
         return;
     }
     if (gone) {
@@ -567,38 +712,93 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     }
     _inPlace = YES;
     _state = SourceStateConnecting;
+    [self updateRaceTimerRate];
     [self linkReady:@"taken over in place"];
 }
 
 // Connecting headphones that are not connected (see kSystemConnectWaitSeconds): wait for the link and for macOS to connect their
 // audio, then take the link over
-- (void)waitForSystemConnection {
-    if (_stopping || _state != SourceStateReconnecting) return;
+- (void)waitForSystemConnection:(NSUInteger)generation {
+    if (_stopping || _state != SourceStateReconnecting || generation != _systemWaitGeneration) return;
     uint64_t now = mach_absolute_time();
     double waited = BBTicksToSeconds(now - _roundStartTicks);
-    BOOL linkUp = [_raceSessions[0] linkStateForAddress:_address] == 2;
-    if (linkUp && !_systemLinkTicks) {
-        _systemLinkTicks = now;
-        BBLog(@"Link is up after %.0f ms, waiting for macOS to connect the headphones' audio", waited * 1000);
-    } else if (!linkUp && _systemLinkTicks) {
-        BBLog(@"The link went down again before macOS connected the headphones' audio");
+    int64_t linkState = [_raceSessions[0] linkStateForAddress:_address];
+    if (_passiveRound && linkState < 0) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [weakSelf waitForSystemConnection:generation];
+        });
+        return;
+    }
+    double sinceLink = _systemLinkTicks ? BBTicksToSeconds(now - _systemLinkTicks) : waited;
+    if (_passiveRound && linkState == 0 && (_passiveLinkConfirmed || sinceLink >= 0.3)) {
+        BBLog(@"The link went down before macOS connected the headphones' audio, returning to standby");
+        _systemWaitGeneration++;
+        _state = SourceStateConnecting;
+        _awaitingLinkDown = NO;
+        _linkStateKnown = YES;
+        _passiveLinkConfirmed = NO;
+        _linkDownTicks = now;
+        _linkPollTicks = now;
         _systemLinkTicks = 0;
+        _systemAudioReadyTicks = 0;
+        [self updateRaceTimerRate];
+        [self reportStatus:LinkStatusStandby];
+        return;
+    }
+    BOOL linkUp = linkState == 2;
+    if (linkUp) {
+        if (_passiveRound) _passiveLinkConfirmed = YES;
+        if (!_systemLinkTicks) {
+            _systemLinkTicks = now;
+            sinceLink = 0;
+            _systemAudioReadyTicks = 0;
+            BBLog(@"Link is up after %.0f ms, waiting for macOS to connect the headphones' audio", waited * 1000);
+        }
+    } else if (!_passiveRound) {
+        if (_systemLinkTicks) {
+            BBLog(@"The link went down again before macOS connected the headphones' audio");
+            _systemLinkTicks = 0;
+            _systemAudioReadyTicks = 0;
+        }
+        if (linkState == 0 && !_systemWaitPaged) {
+            BBLog(@"Link dropped before macOS connected; paging now");
+            _systemWaitPaged = YES;
+            _roundStartTicks = now;
+            waited = 0;
+            [_raceSessions[0] connectDevice:_uuid];
+        }
     }
     if (_systemLinkTicks) {
-        double sinceLink = BBTicksToSeconds(now - _systemLinkTicks);
-        if ([_audioGuard systemHasHeadphonesMusicOutput]) {
-            BBLog(@"macOS connected the headphones' audio %.0f ms after the link came up, taking the link over", sinceLink * 1000);
-            __weak typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSystemConnectSettleSeconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                typeof(self) strongSelf = weakSelf;
-                if (strongSelf && !strongSelf->_stopping && strongSelf->_state == SourceStateReconnecting) [strongSelf takeOverInPlace];
-            });
-            return;
-        }
-        if (sinceLink > kSystemConnectWaitSeconds) {
-            BBLog(@"macOS did not connect the headphones' audio within %.0f s of the link coming up, taking the link over anyway", kSystemConnectWaitSeconds);
-            [self takeOverInPlace];
-            return;
+        if (linkUp && [_audioGuard systemHasHeadphonesMusicOutput]) {
+            if (!_systemAudioReadyTicks) {
+                _systemAudioReadyTicks = now;
+                BBLog(@"macOS connected the headphones' audio %.0f ms after the link came up, taking the link over", sinceLink * 1000);
+            }
+            if (BBTicksToSeconds(now - _systemAudioReadyTicks) >= kSystemConnectSettleSeconds) {
+                [self takeOverInPlace];
+                return;
+            }
+        } else {
+            _systemAudioReadyTicks = 0;
+            if (sinceLink > kSystemConnectWaitSeconds) {
+                if (_passiveRound && ![_audioGuard systemHasHeadphonesDevice]) {
+                    BBLog(@"macOS did not connect the headphones' audio within %.0f s of the link coming up (no audio device), grabbing the signaling channel directly",
+                          kSystemConnectWaitSeconds);
+                    _systemWaitGeneration++;
+                    _passiveFallbackToRace = YES;
+                    _systemLinkTicks = 0;
+                    _systemAudioReadyTicks = 0;
+                    _takeover.warmup = ACLWarmupSkipped;
+                    _state = SourceStateConnecting;
+                    [self updateRaceTimerRate];
+                    [self linkReady:@"macOS did not connect audio"];
+                    return;
+                }
+                BBLog(@"macOS did not connect the headphones' audio within %.0f s of the link coming up, taking the link over anyway", kSystemConnectWaitSeconds);
+                [self takeOverInPlace];
+                return;
+            }
         }
     } else {
         if (waited > 8 && !_waitHintShown) {
@@ -614,7 +814,9 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         }
     }
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf waitForSystemConnection]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [weakSelf waitForSystemConnection:generation];
+    });
 }
 
 - (void)restartRound:(NSString *)reason {
@@ -624,6 +826,12 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         return;
     }
     if (_waitForLink) {
+        if (_inPlace) {
+            _passiveWarmupDroppedLink = YES;
+            if (_takeover.warmup != ACLWarmupFailed) _takeover.warmup = ACLWarmupFailed;
+            [self stopWithReason:[NSString stringWithFormat:@"Passive in-place takeover failed (%@); ending session", reason] exitCode:2];
+            return;
+        }
         // Grabbing by itself only takes the chance the headphones' own connection gives: no forced disconnect, no paging
         [self stopWithReason:[NSString stringWithFormat:@"Not grabbed when the headphones connected (%@), leaving them to macOS", reason] exitCode:2];
         return;
@@ -648,10 +856,19 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     [self startRoundPagingAfter:1];
 }
 
+// The link is ours to grab channels on: record how it came up (an in-place takeover recorded it already). A round after a failed
+// in-place takeover is on a new link: the warmup's result stays, as failed, so it shows that it was tried
+- (void)noteTakeover {
+    if (_inPlace) return;
+    _takeover.method = _passiveRound ? SourceTakeoverPassive : SourceTakeoverPaged;
+    if (_takeover.warmup == ACLWarmupSucceeded) _takeover.warmup = ACLWarmupFailed;
+}
+
 - (void)linkReady:(NSString *)reason {
     if (_state != SourceStateConnecting || _awaitingLinkDown) return;
     _state = SourceStateRacing;
-    if (_passiveRound) {
+    [self noteTakeover];
+    if (_passiveRound && !_inPlace) {
         BBLog(@"Round %lu/%lu: the headphones connected to this Mac, grabbing the signaling channel", (unsigned long)_round, (unsigned long)kRaceRounds);
         [self reportStatus:LinkStatusConnecting];
     }
@@ -736,6 +953,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     }
     BBLog(@"Grabbed the HFP channel: RFCOMM %u, request #%lu (earlier failures %@), MTU %u", _handsfreeChannel, (unsigned long)_handsfreeAttempts,
         _handsfreeRefusals.count ? _handsfreeRefusals : @"none", mtu);
+    _handsfreeGrabbed = YES;
     _gateway = [[HandsfreeGateway alloc] initWithSocket:[[L2CAPSocket alloc] initWithFD:fd outMTU:mtu]];
     _gateway.logHandler = ^(NSString *message) { BBLog(@"%@", message); };
     __weak typeof(self) weakSelf = self;
@@ -750,6 +968,9 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         if (!strongSelf) return;
         BBLog(@"HFP channel closed");
         strongSelf->_gateway = nil;
+        strongSelf->_handsfreeDroppedTicks = mach_absolute_time();
+        // Race for it again at once, before macOS takes it
+        [strongSelf updateRaceTimerRate];
         // From now on battery level goes to macOS (if it connects HFP); our value is void
         if (strongSelf->_batteryPercent >= 0) {
             strongSelf->_batteryPercent = -1;
@@ -765,6 +986,8 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         [_handsfreeSession closeRFCOMM:_uuid channel:_handsfreeChannel];
     }
     _handsfreeLost = NO;
+    _handsfreeGrabbed = NO;
+    _handsfreeDroppedTicks = 0;
     _handsfreeBusyStreak = 0;
 }
 
@@ -828,6 +1051,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         BBLog(@"AVRCP channel closed");
         strongSelf->_avrcp = nil;
         if (strongSelf->_remoteVolumeHandler) strongSelf->_remoteVolumeHandler(-1);
+        [strongSelf updateRaceTimerRate];
     };
     [_avrcp start];
 }
@@ -870,6 +1094,26 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     if (_inPlace && !_signal) return;
     [self avrcpTick];
     [self handsfreeTick];
+    [self updateRaceTimerRate];
+}
+
+// Fast while connecting or setting up the stream, or while a channel still waits to be grabbed; slow otherwise
+- (void)updateRaceTimerRate {
+    if (!_raceTimer) return;
+    // HFP: held, given up on, or never grabbed and still missing 10 s after the link came up (headphones without HFP, or
+    // macOS holds it from the start: the retries then go on at the slow rate). One we held that dropped races at 40 ms again
+    // until it is grabbed back, given up on (macOS took it: kHandsfreeBusyLimit busy refusals in a row) or 10 s have passed
+    uint64_t raceFrom = _handsfreeGrabbed ? _handsfreeDroppedTicks : _linkTicks;
+    BOOL handsfreeSettled = _gateway || _handsfreeLost || !_handsfreeSession.ready ||
+                            (raceFrom && BBTicksToSeconds(mach_absolute_time() - raceFrom) > 10);
+    // AVRCP: held or given up on; one that dropped (neither) keeps the timer fast the same way
+    BOOL settled = (_state == SourceStateMediaReady || _state == SourceStateStreaming) && (_avrcp || _avrcpLost || !_avrcpSession.ready) &&
+                   handsfreeSettled && !_stopping;
+    if (settled == _raceTimerIdle) return;
+    _raceTimerIdle = settled;
+    double interval = settled ? kRaceIdleInterval : kRaceInterval;
+    dispatch_source_set_timer(_raceTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), (uint64_t)(interval * NSEC_PER_SEC),
+                              settled ? 50 * NSEC_PER_MSEC : NSEC_PER_MSEC);
 }
 
 // Whether a passive round may send a request now: only when the link was just seen down, so a request reaches the headphones
@@ -924,10 +1168,46 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     [_raceSessions[0] cancelConnection:_uuid];
 }
 
+// Passive system-first standby: never sends openChannel(PSM 25) while waiting; listens via peerConnectedHandler and polls
+// bluetoothd's local link state every kLinkPollSeconds so macOS can establish native A2DP first when the headphones reconnect
+- (void)passiveSystemFirstTick {
+    uint64_t now = mach_absolute_time();
+    if (_linkPollTicks && now - _linkPollTicks < BBSecondsToTicks(kLinkPollSeconds)) return;
+    _linkPollTicks = now;
+    int64_t state = [_raceSessions[0] linkStateForAddress:_address];
+    if (state < 0) return;
+    if (_awaitingLinkDown) {
+        if (state != 0) {
+            if (!_linkStateKnown) {
+                BBLog(@"The headphones are connected to this Mac (bluetoothd state %lld), leaving that link alone until it goes down", state);
+            }
+            _linkStateKnown = YES;
+            [self releaseLingeringLinkIfIdle:now];
+            return;
+        }
+        if (_linkStateKnown) BBLog(@"The link to the headphones went down, waiting for them to connect again");
+        _awaitingLinkDown = NO;
+        _linkStateKnown = YES;
+        _linkDownTicks = now;
+        return;
+    }
+    if (state == 0) {
+        _linkDownTicks = now;
+        return;
+    }
+    if (state == 2) {
+        [self beginPassiveSystemConnection:@"polling"];
+    }
+}
+
 - (void)signalTick {
     // Start requesting without waiting for the link: macOS connects AVDTP right after SDP completes (observed about 20ms
     // before isConnected turns true), so waiting for the link is too late; requests before the link is up just fail, at little cost
     if (_passiveRound && _state == SourceStateConnecting) {
+        if ([self shouldUsePassiveSystemFirst]) {
+            [self passiveSystemFirstTick];
+            return;
+        }
         if (![self passiveMaySend]) return;
     } else if (_state == SourceStateConnecting && _device.isConnected) {
         [self linkReady:@"polling"];
@@ -975,16 +1255,18 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         _refusalStreak = result == 454 ? _refusalStreak + 1 : 0;
         if (result == kNoLinkResult) _linkDownTicks = mach_absolute_time();
         // Any other answer means the link is up: in a passive round it has just come up (see passiveMaySend)
-        else if (_passiveRound && _state == SourceStateConnecting && !_stopping) [self linkReady:@"the headphones answered a request"];
+        else if (_passiveRound && _state == SourceStateConnecting && !_stopping && ![self shouldUsePassiveSystemFirst]) [self linkReady:@"the headphones answered a request"];
         if (_refusalStreak >= kHeldRefusalLimit && _linkUpAtRoundStart && _state == SourceStateRacing && !_stopping) {
             [self restartRound:[NSString stringWithFormat:@"%lu consecutive refusals on a link that was already up, macOS holds the signaling channel",
                                 (unsigned long)_refusalStreak]];
         }
         return;
     }
-    if ((_state != SourceStateRacing && _state != SourceStateConnecting) || _stopping) {
-        // A success arriving after we already won: close only this session's own channel, leaving the grabbed one alone
-        close(fd);
+    if ((_state != SourceStateRacing && _state != SourceStateConnecting) || _stopping ||
+        (_passiveRound && _state == SourceStateConnecting && [self shouldUsePassiveSystemFirst])) {
+        // A success arriving after we already won (or from an in-flight standby request after passive system-first was turned on):
+        // close only this session's own channel, leaving the grabbed one alone
+        if (fd >= 0) close(fd);
         [session closeChannel:_uuid psm:kAVDTPPSM];
         BBLog(@"%@: late success (CID 0x%04X) closed", session.label, cid);
         return;
@@ -992,6 +1274,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     _signalSession = session;
     // Grabbed before the link-up event or polling reported it: count from now
     if (!_linkTicks) _linkTicks = mach_absolute_time();
+    [self noteTakeover];
     _signal = [[L2CAPSocket alloc] initWithFD:fd outMTU:mtu];
     BBLog(@"Grabbed the signaling channel: %@, request #%lu (earlier refusals %@), CID 0x%04X, outgoing MTU %u, %@", session.label, (unsigned long)_attempts,
         _refusals.count ? _refusals : @"none", cid, mtu, [_signal describeType]);
@@ -1891,16 +2174,29 @@ static const double kQuietPollInterval = 0.02;
             return;
         }
         _wifi24GHz = A2DPWiFiOn24GHz();
+        [self refreshBLEHIDCoexistence];
         _lastWiFiCheckTicks = mach_absolute_time();
-        _encoderMTU = [_codec effectiveMTUForOutMTU:_media.outMTU prefer2DH5:_wifi24GHz];
+        uint16_t uncappedMTU = [_codec effectiveMTUForOutMTU:_media.outMTU prefer2DH5:_wifi24GHz];
+        _encoderMTU = [self encoderMTUForConfiguration:_configuration];
         NSString *wifiSummary = A2DPWiFiSummary();
-        if (_encoderMTU < _media.outMTU) {
+        if (_encoderMTU < uncappedMTU) {
+            BBLog(@"Bluetooth LE pointer on the radio (Wi-Fi: %@): capping effective media MTU %u → %u (single 2-DH3 packet)", wifiSummary,
+                _media.outMTU, _encoderMTU);
+        } else if (_encoderMTU < _media.outMTU) {
             BBLog(@"Wi-Fi is on %@: capping effective media MTU %u → %u (single 2-DH5 slot)", wifiSummary, _media.outMTU, _encoderMTU);
         } else {
             BBLog(@"Wi-Fi: %@; effective media MTU %u (channel MTU %u)", wifiSummary, _encoderMTU, _media.outMTU);
         }
         NSString *error = nil;
         id<A2DPEncoder> encoder = [_codec encoderForConfiguration:_configuration outMTU:_encoderMTU options:[self encoderOptions] error:&error];
+        if (!encoder && _encoderMTU < uncappedMTU) {
+            // The short packet cap is an optimization: when the encoder cannot open at it, stream at the usual MTU instead
+            BBLog(@"%@ encoder creation at the 2-DH3 MTU %u failed (%@), using effective media MTU %u instead", _codec.displayName,
+                _encoderMTU, error, uncappedMTU);
+            _encoderMTU = uncappedMTU;
+            error = nil;
+            encoder = [_codec encoderForConfiguration:_configuration outMTU:_encoderMTU options:[self encoderOptions] error:&error];
+        }
         if (!encoder) {
             BBLog(@"%@ encoder creation failed: %@", _codec.displayName, error);
             _failedCodecs[_codec.identifier] = @(CodecFallbackEncoderUnavailable);
@@ -1913,12 +2209,14 @@ static const double kQuietPollInterval = 0.02;
         _streamer.stallHandler = ^(double maxKbps) { [weakSelf mediaStalled:maxKbps]; };
         _streamer.finishedHandler = ^{ [weakSelf stopWithReason:@"Audio playback finished" exitCode:0]; };
     } else {
-        // Recheck Wi-Fi band on resume from idle suspend in case it switched while suspended
+        // Recheck Wi-Fi band and Bluetooth LE pointers on resume from idle suspend in case they changed while suspended
         BOOL wifi24 = A2DPWiFiOn24GHz();
+        BOOL coexChanged = [self refreshBLEHIDCoexistence];
         _lastWiFiCheckTicks = mach_absolute_time();
-        if (wifi24 != _wifi24GHz) {
+        if (wifi24 != _wifi24GHz || coexChanged) {
+            NSString *reason = [self linkChangeReasonWiFi:wifi24 != _wifi24GHz coexistence:coexChanged wifi24:wifi24];
             _wifi24GHz = wifi24;
-            [self applyEffectiveMTUIfNeeded];
+            [self applyEffectiveMTUIfNeeded:reason];
         }
     }
     BBLog(@"START accepted, streaming %@", _configuration.summary);
@@ -1932,6 +2230,8 @@ static const double kQuietPollInterval = 0.02;
     [self reportStatus:LinkStatusStreaming];
     // Start from the newest sound: a backlog sent at once overfills the headphones before they play (see dropBacklog)
     if (_systemAudio) [_systemAudio dropBacklog];
+    // Back to the streaming fetch interval now, not at the next idle check (up to 200 ms later)
+    _systemAudio.lowPower = NO;
     [_streamer start];
     if (_systemAudio && !_idleTimer) {
         __weak typeof(self) weakSelf = self;
@@ -1953,6 +2253,48 @@ static const double kQuietPollInterval = 0.02;
 - (double)droppedSeconds {
     SystemAudioSource *capture = _systemAudio;
     return capture && capture.sampleRate > 0 ? (double)capture.droppedFrames / capture.sampleRate : 0;
+}
+
+- (MediaStreamerBlockStats)writeBlockStats {
+    MediaStreamer *streamer = _streamer;
+    if (streamer) return streamer.blockStats;
+    MediaStreamerBlockStats none = { .sendBufferBytes = -1, .sendLowWaterBytes = -1 };
+    return none;
+}
+
+- (BOOL)shortPacketsActive {
+    return _streamer && _media && _codec && _encoderMTU > 0 &&
+           _encoderMTU < [_codec effectiveMTUForOutMTU:_media.outMTU prefer2DH5:_wifi24GHz];
+}
+
+- (uint16_t)effectiveMTU {
+    return _streamer ? _encoderMTU : 0;
+}
+
+- (uint16_t)channelMTU {
+    return _streamer ? _media.outMTU : 0;
+}
+
+- (SourceTakeover)takeover {
+    return _takeover;
+}
+
+NSString *SourceTakeoverDescription(SourceTakeover takeover) {
+    NSString *method = @"none yet", *warmup = @"none";
+    switch (takeover.method) {
+        case SourceTakeoverNone: break;
+        case SourceTakeoverInPlace: method = @"in-place"; break;
+        case SourceTakeoverPassive: method = @"passive"; break;
+        case SourceTakeoverPaged: method = @"paged"; break;
+    }
+    switch (takeover.warmup) {
+        case ACLWarmupNone: break;
+        case ACLWarmupSucceeded: warmup = @"succeeded"; break;
+        case ACLWarmupSkipped: warmup = @"skipped"; break;
+        case ACLWarmupFailed: warmup = @"failed"; break;
+    }
+    if (takeover.warmupMs > 0) warmup = [warmup stringByAppendingFormat:@" (%.0f ms)", takeover.warmupMs];
+    return [NSString stringWithFormat:@"%@, ACL warmup %@", method, warmup];
 }
 
 // Encoder error while streaming: with live capture (idle timer present), close the stream within this session and switch to
@@ -2051,9 +2393,11 @@ static const double kQuietPollInterval = 0.02;
         BBTicksToSeconds(now - _lastWiFiCheckTicks) >= kWiFiCheckInterval) {
         _lastWiFiCheckTicks = now;
         BOOL wifi24 = A2DPWiFiOn24GHz();
-        if (wifi24 != _wifi24GHz) {
+        BOOL coexChanged = [self refreshBLEHIDCoexistence];
+        if (wifi24 != _wifi24GHz || coexChanged) {
+            NSString *reason = [self linkChangeReasonWiFi:wifi24 != _wifi24GHz coexistence:coexChanged wifi24:wifi24];
             _wifi24GHz = wifi24;
-            [self applyEffectiveMTUIfNeeded];
+            [self applyEffectiveMTUIfNeeded:reason];
         }
     }
 
@@ -2076,7 +2420,9 @@ static const double kQuietPollInterval = 0.02;
 
     // Playback status reported to the headphones: streaming and sound within the last 1 s
     _avrcp.playing = _state == SourceStateStreaming && quiet < 1;
-    if (_state == SourceStateMediaReady && (_idleSuspended || _remoteSuspended)) [_systemAudio keepRecentOnly];
+    BOOL suspended = _state == SourceStateMediaReady && (_idleSuspended || _remoteSuspended);
+    if (suspended) [_systemAudio keepRecentOnly];
+    _systemAudio.lowPower = suspended;
     if (_state == SourceStateMediaReady && _remoteSuspended && quiet > 1.0) _remoteSuspendSawSilence = YES;
     if (!testMode && !_testFinished) {
         if (_state == SourceStateStreaming && quiet > kIdleSuspendSeconds) {
@@ -2153,15 +2499,45 @@ static const double kQuietPollInterval = 0.02;
     _pendingReconfigure = YES;
 }
 
-- (void)applyEffectiveMTUIfNeeded {
+// Main queue. Takes a census of the Bluetooth HID devices (Coexistence.h; this also updates the flag the media thread reads
+// for slow adaptive bitrate recovery) and returns YES when _bleHIDCoex changed
+- (BOOL)refreshBLEHIDCoexistence {
+    A2DPHIDCensus census = A2DPBluetoothHIDCensus();
+    BOOL coex = A2DPBLEHIDCoexActiveCached();
+    if (coex == _bleHIDCoex) return NO;
+    _bleHIDCoex = coex;
+    if (coex) {
+        BBLog(@"Bluetooth LE pointer on the radio (%@): coexistence mode on (slow adaptive bitrate recovery, %@)", A2DPHIDCensusSummary(census),
+            [BBExperiments shared].shortPackets ? @"2-DH3 packets where the codec allows" : @"2-DH3 packets turned off by the experiment");
+    } else {
+        BBLog(@"No Bluetooth LE pointer for %.0f s (%@): coexistence mode off", kA2DPBLEHIDCoexHoldSeconds, A2DPHIDCensusSummary(census));
+    }
+    return YES;
+}
+
+- (NSString *)linkChangeReasonWiFi:(BOOL)wifiChanged coexistence:(BOOL)coexChanged wifi24:(BOOL)wifi24 {
+    NSMutableArray<NSString *> *reasons = [NSMutableArray array];
+    if (wifiChanged) [reasons addObject:wifi24 ? @"Wi-Fi switched to 2.4 GHz" : @"Wi-Fi left 2.4 GHz"];
+    if (coexChanged) [reasons addObject:_bleHIDCoex ? @"Bluetooth LE pointer connected" : @"Bluetooth LE pointer gone"];
+    return [NSString stringWithFormat:@"%@ (Wi-Fi: %@)", [reasons componentsJoinedByString:@", "], A2DPWiFiSummary()];
+}
+
+- (uint16_t)encoderMTUForConfiguration:(CodecConfiguration *)configuration {
+    return A2DPEffectiveMTU(_codec, configuration, _media.outMTU, _wifi24GHz, _bleHIDCoex);
+}
+
+- (void)shortPacketsChanged {
+    if (_stopping) return;
+    [self applyEffectiveMTUIfNeeded:[BBExperiments shared].shortPackets ? @"Short packets turned on" : @"Short packets turned off"];
+}
+
+- (void)applyEffectiveMTUIfNeeded:(NSString *)reason {
     if (!_streamer || !_media || !_codec || !_configuration) return;
-    uint16_t targetMTU = [_codec effectiveMTUForOutMTU:_media.outMTU prefer2DH5:_wifi24GHz];
+    uint16_t targetMTU = [self encoderMTUForConfiguration:_configuration];
     if (targetMTU == _encoderMTU) {
-        BBLog(@"Wi-Fi band changed (%@); effective media MTU stays %u for %@", A2DPWiFiSummary(), _encoderMTU, _codec.displayName);
+        BBLog(@"%@; effective media MTU stays %u for %@", reason, _encoderMTU, _codec.displayName);
         return;
     }
-    NSString *reason = _wifi24GHz ? @"Wi-Fi switched to 2.4 GHz (capping to single 2-DH5 slot)"
-                                  : @"Wi-Fi left 2.4 GHz (restoring full media MTU)";
     if ([_streamer applyOutMTU:targetMTU]) {
         BBLog(@"%@: effective media MTU %u → %u (applied in place by the encoder)", reason, _encoderMTU, targetMTU);
         _encoderMTU = targetMTU;
@@ -2198,7 +2574,7 @@ static const double kQuietPollInterval = 0.02;
         return YES;
     }
     A2DPCodec *codec = _codec;
-    uint16_t mtu = [_codec effectiveMTUForOutMTU:_media.outMTU prefer2DH5:_wifi24GHz];
+    uint16_t mtu = [self encoderMTUForConfiguration:configuration];
     CodecOptions *options = [self encoderOptions];
     __block NSString *error = nil;
     BOOL replaced = [_streamer replaceEncoderWith:^id<A2DPEncoder> {
@@ -2329,11 +2705,23 @@ static const double kQuietPollInterval = 0.02;
 
 #pragma mark Shutdown
 
+- (BOOL)relinkWithReason:(NSString *)reason {
+    if (_stopping || _takeover.method == SourceTakeoverNone) return NO;
+    [self reportStatus:LinkStatusConnecting];
+    [self stopWithReason:reason exitCode:SourceExitRelink];
+    return YES;
+}
+
 - (void)stopWithReason:(NSString *)reason exitCode:(int)exitCode {
     if (_stopping) return;
     _stopping = YES;
     _exitCode = exitCode;
-    BOOL normal = exitCode == 0 || exitCode == 130 || exitCode == SourceExitHandedToSystem || exitCode == SourceExitRetryNow;
+    // A takeover under way ends here: its delayed steps do nothing anymore, and the warmup's silence stops
+    _takeoverGeneration++;
+    _systemWaitGeneration++;
+    [self releaseWarmup];
+    BOOL normal = exitCode == 0 || exitCode == 130 || exitCode == SourceExitHandedToSystem || exitCode == SourceExitRetryNow ||
+                  exitCode == SourceExitRelink;
     BBLog(@"%@: %@", normal ? @"Ended" : @"Failed", reason);
     if (_raceTimer) {
         dispatch_source_cancel(_raceTimer);
@@ -2377,9 +2765,11 @@ static const double kQuietPollInterval = 0.02;
         [self resetAvrcp];
         if (_media) [_mediaSession closeChannel:_uuid psm:kAVDTPPSM];
         if (_signalSession) [_signalSession closeChannel:_uuid psm:kAVDTPPSM];
-        if ((!_wasConnected || _handToSystem || _exitCode == SourceExitStallRecovery) && !_endedByPeer && _raceSessions.count) {
+        BOOL relink = _exitCode == SourceExitRelink;
+        if ((((!_wasConnected || _handToSystem || _exitCode == SourceExitStallRecovery) && !_endedByPeer) || relink) && _raceSessions.count) {
             // A forced disconnect also drops all of macOS's services on this device; do it only when we initiated the
-            // connection, when handing the headphones back to macOS, or when recovering from a deadlocked media stall.
+            // connection, when handing the headphones back to macOS, when recovering from a deadlocked media stall, or always
+            // when the link is to be rebuilt.
             // Not when the headphones ended the session themselves (powering off, switching to another device): the link is theirs to keep or drop
             [_raceSessions[0] cancelConnection:_uuid];
             BBLog(@"Requested baseband disconnect");
@@ -2391,6 +2781,27 @@ static const double kQuietPollInterval = 0.02;
         [self reconnectForSystem:0];
         return;
     }
+    if (_exitCode == SourceExitRelink && _uuid && _raceSessions.count) {
+        [self finishWhenLinkDown:mach_absolute_time()];
+        return;
+    }
+    [self finishTeardown];
+}
+
+// The next session must not get the same link again, with whatever priority the controller gave it. Asked often: the headphones
+// or bluetoothd can bring a new link up within a few hundred ms. Only state 0 proves the ACL is gone (not -1 on XPC error or a
+// transient state while tearing down)
+- (void)finishWhenLinkDown:(uint64_t)since {
+    double waited = BBTicksToSeconds(mach_absolute_time() - since);
+    int64_t state = [_raceSessions[0] linkStateForAddress:_address];
+    BOOL down = state == 0;
+    if (!down && waited < kRelinkMaxWaitSeconds) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self finishWhenLinkDown:since]; });
+        return;
+    }
+    if (down) BBLog(@"The link is down after %.0f ms, connecting again on a new one", waited * 1000);
+    else if (state < 0) BBLog(@"Could not confirm the link went down after %.0f s (bluetoothd state %lld): continuing anyway, its priority may be the old one", waited, state);
+    else BBLog(@"The link is still not down after %.0f s (bluetoothd state %lld): something else keeps it, so its priority may be the old one", waited, state);
     [self finishTeardown];
 }
 

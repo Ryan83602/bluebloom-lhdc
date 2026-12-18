@@ -1,4 +1,5 @@
 #import "StreamController.h"
+#import "BBExperiments.h"
 #import "BBLog.h"
 #include <mach/mach_time.h>
 
@@ -14,6 +15,9 @@
     LinkStatus _sessionStatus;  // Last status the current session reported
     BOOL _releaseNextLink;      // The last session's headphones left (powered off) with the link still up
     uint64_t _launchTicks;
+    BOOL _relinkNext;           // The last session dropped the link to rebuild it
+    BOOL _skipPassiveWarmupNext; // The last passive in-place takeover lost the link: grab directly on the next passive reconnect once
+    SourceTakeover _lastTakeover;
 }
 
 - (instancetype)initWithDevice:(IOBluetoothDevice *)device virtualDevice:(BOOL)virtualDevice {
@@ -22,8 +26,31 @@
         _virtualDevice = virtualDevice;
         _status = LinkStatusStopped;
         _stopCompletions = [NSMutableArray array];
+        (void)[BBExperiments shared];  // Watches the defaults, and posts the notification, only once it exists
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(experimentsDidChange:)
+                                                   name:BBExperimentsDidChangeNotification object:nil];
     }
     return self;
+}
+
+// Posted on whatever thread changed the switch
+- (void)experimentsDidChange:(NSNotification *)notification {
+    NSString *key = notification.userInfo[BBExperimentChangedKey];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf experimentChanged:key]; });
+}
+
+- (void)experimentChanged:(NSString *)key {
+    if (!_running) return;
+    if ([key isEqualToString:BBExperimentShortPacketsKey]) {
+        [_session shortPacketsChanged];
+    } else if ([key isEqualToString:BBExperimentInheritACLPriorityKey]) {
+        // While waiting for the link (LinkStatusStandby), relinkWithReason: is a no-op: the passive session reads
+        // inheritACLPriority live and picks up the new setting when the headphones reconnect
+        _skipPassiveWarmupNext = NO;
+        BOOL on = [BBExperiments shared].inheritACLPriority;
+        [_session relinkWithReason:[NSString stringWithFormat:@"inherit-acl-priority turned %@, reconnecting the headphones on a new link", on ? @"on" : @"off"]];
+    }
 }
 
 - (void)report:(LinkStatus)status rate:(double)rate battery:(int)battery {
@@ -52,6 +79,7 @@
 
 - (void)connectNow {
     _connectRequested = YES;
+    _skipPassiveWarmupNext = NO;
     if (!_running) {
         [self start];
         return;
@@ -73,6 +101,10 @@
     session.waitForLink = !requested;
     session.releaseLingeringLink = !requested && _releaseNextLink;
     _releaseNextLink = NO;
+    session.relinking = requested && _relinkNext;
+    _relinkNext = NO;
+    session.skipPassiveWarmup = !requested && _skipPassiveWarmupNext;
+    _skipPassiveWarmupNext = NO;
     _launchTicks = mach_absolute_time();
     if (_optionsProvider) session.options = _optionsProvider();
     session.desiredSampleRate = _desiredSampleRate;
@@ -112,6 +144,7 @@
     if (generation != _generation) return;
     A2DPSource *ended = _session;
     _session = nil;
+    if (ended.takeover.method != SourceTakeoverNone) _lastTakeover = ended.takeover;
     if (!_running) {
         [self report:LinkStatusStopped rate:0 battery:-1];
         NSArray<dispatch_block_t> *completions = [_stopCompletions copy];
@@ -125,6 +158,13 @@
         return;
     }
     if (exitCode == SourceExitRetryNow) {
+        [self launch];
+        return;
+    }
+    if (exitCode == SourceExitRelink) {
+        _connectRequested = YES;
+        _relinkNext = YES;
+        _skipPassiveWarmupNext = NO;
         [self launch];
         return;
     }
@@ -147,6 +187,7 @@
     else if (_sessionStatus == LinkStatusWaitingHeadset) _outcome = LinkStatusWaitingHeadset;
     else _outcome = LinkStatusFailed;
     _releaseNextLink = ended.headphonesLeft;
+    _skipPassiveWarmupNext = ended.passiveWarmupDroppedLink;
     BBLog(@"Session ended (code %d), waiting for the headphones to connect by themselves", exitCode);
     // A waiting session that ended without streaming within 2 s: wait as long before the next, so nothing can cycle quickly
     if (ended.waitForLink && !streamed && BBTicksToSeconds(mach_absolute_time() - _launchTicks) < 2) {
@@ -197,6 +238,29 @@
     return _session.droppedSeconds;
 }
 
+- (MediaStreamerBlockStats)writeBlockStats {
+    if (_session) return _session.writeBlockStats;
+    MediaStreamerBlockStats none = { .sendBufferBytes = -1, .sendLowWaterBytes = -1 };
+    return none;
+}
+
+- (BOOL)shortPacketsActive {
+    return _session.shortPacketsActive;
+}
+
+- (uint16_t)effectiveMTU {
+    return _session.effectiveMTU;
+}
+
+- (uint16_t)channelMTU {
+    return _session.channelMTU;
+}
+
+- (SourceTakeover)takeover {
+    if (_session && _session.takeover.method != SourceTakeoverNone) return _session.takeover;
+    return _lastTakeover;
+}
+
 - (void)braceFor:(double)seconds {
     [_session braceFor:seconds];
 }
@@ -211,6 +275,7 @@
 
 - (void)stopWithCompletion:(dispatch_block_t)completion {
     _connectRequested = NO;
+    _skipPassiveWarmupNext = NO;
     if (!_running) {
         // Stopping in progress (the session has not ended yet): call back once it ends; if already stopped, call back right away
         if (_session && completion) [_stopCompletions addObject:[completion copy]];

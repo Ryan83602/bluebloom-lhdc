@@ -2,6 +2,8 @@
 // themselves (powered on, or bluetoothd reconnecting after the link dropped) and grabs them then, once each time. It never retries on its own: after an attempt fails it reports why
 // (LinkStatusFailed, LinkStatusBusy, LinkStatusWaitingHeadset) and waits again. When a session hands the headphones back to macOS as decided by capabilitiesHandler, it stays in
 // LinkStatusSystem. Shared by the command-line serve and the menu bar app.
+// Follows two experiment switches while running (BBExperiments): short-packets applies to the stream in place,
+// inherit-acl-priority drops the link and connects again, so the change is tried on a new link.
 
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
@@ -44,6 +46,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) CodecFallbackReason fallbackReason;
 @property (nonatomic, readonly) double recentKbps;
 @property (nonatomic, readonly) double droppedSeconds;
+@property (nonatomic, readonly) MediaStreamerBlockStats writeBlockStats;
+@property (nonatomic, readonly) BOOL shortPacketsActive;
+@property (nonatomic, readonly) uint16_t effectiveMTU;
+@property (nonatomic, readonly) uint16_t channelMTU;
+// Of the current session, or of the last one that got the link while a new one still waits for it
+@property (nonatomic, readonly) SourceTakeover takeover;
 - (void)braceFor:(double)seconds;
 @property (nonatomic, readonly) double headsetDelayMs;
 @property (nonatomic, readonly, nullable) NSUUID *deviceIdentifier;
